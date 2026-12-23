@@ -21,7 +21,7 @@ if _WX_AVAILABLE:
     class SettingsDialog(wx.Dialog):
         """Simple dialog for editing plugin settings."""
 
-        _PROVIDERS = ["openai", "anthropic", "ollama", "bedrock"]
+        _PROVIDERS = ["openai", "anthropic", "ollama", "bedrock", "gemini"]
         # Suggested default model per provider. Used only to pre-fill the Model
         # field when switching providers if it is empty or still holds another
         # provider's default — a custom entry is never overwritten. The Bedrock
@@ -35,6 +35,14 @@ if _WX_AVAILABLE:
             "anthropic": "claude-opus-5-5",
             "ollama": "llama3.1",
             "bedrock": "us.anthropic.claude-opus-5-5",
+            "gemini": "gemini-3.5-flash-lite",
+        }
+        _DEFAULT_BASE_URLS = {
+            "openai": "",
+            "anthropic": "",
+            "ollama": "http://localhost:11434",
+            "bedrock": "",
+            "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
         }
         # User-Agents proven accepted (HTTP 200) at opencode.ai's edge in
         # issue #149; urllib's default (Python-urllib/...) is rejected (403).
@@ -102,7 +110,7 @@ if _WX_AVAILABLE:
             self._supports_vision = wx.CheckBox(self._scrolled)
             self._supports_vision.SetValue(self._settings.llm_supports_vision)
             self._supports_vision.SetToolTip(
-                "Enable when the model accepts image input (e.g. gpt-4o, claude-3.x, llava). "
+                "Enable when the model accepts image input (e.g. gpt-4o, gemini-3.5-flash-lite, claude-3.x, llava). "
                 "Disable for text-only models to avoid sending image data they cannot process."
             )
             grid.Add(self._supports_vision, 1)
@@ -334,6 +342,7 @@ if _WX_AVAILABLE:
             # toggle the dropdown. Also set the AWS fields' visibility to match
             # the stored provider.
             self._maybe_fill_default_model()
+            self._maybe_fill_default_base_url()
             self._update_aws_visibility()
 
         def _on_scroll_wheel(self, event) -> None:
@@ -346,9 +355,10 @@ if _WX_AVAILABLE:
             event.StopPropagation()
 
         def _on_provider_changed(self, event) -> None:
-            """React to a provider selection change: suggest a default model
-            and show/hide the Bedrock-only AWS fields."""
+            """React to a provider selection change: suggest a default model,
+            update known default endpoint URLs, and show/hide Bedrock AWS fields."""
             self._maybe_fill_default_model()
+            self._maybe_fill_default_base_url()
             self._update_aws_visibility()
 
         def _update_aws_visibility(self) -> None:
@@ -377,6 +387,14 @@ if _WX_AVAILABLE:
             current = self._model.GetValue().strip()
             if current == "" or current in self._DEFAULT_MODELS.values():
                 self._model.SetValue(default)
+
+        def _maybe_fill_default_base_url(self) -> None:
+            """Update the base URL when switching between providers using known defaults."""
+            provider = self._PROVIDERS[self._provider.GetSelection()]
+            default_url = self._DEFAULT_BASE_URLS.get(provider, "")
+            current = self._base_url.GetValue().strip()
+            if current == "" or current in self._DEFAULT_BASE_URLS.values():
+                self._base_url.SetValue(default_url)
 
         def apply_to(self, settings) -> bool:
             """Write dialog values back to settings object.

@@ -3030,6 +3030,17 @@ class TestGeminiEndpointDetection:
             client._settings.llm_base_url = url
             assert client._is_gemini_endpoint() is False, url
 
+    def test_gemini_provider_defaults_base_url_and_endpoint_detection(self):
+        client = _make_client()
+        client._settings.llm_provider = "gemini"
+        client._settings.llm_base_url = ""
+        assert client._is_gemini_endpoint() is True
+        assert client._openai_base_url() == client._GEMINI_DEFAULT_BASE_URL
+        assert (
+            client._openai_endpoint_url(client._openai_base_url())
+            == f"{client._GEMINI_DEFAULT_BASE_URL}/chat/completions"
+        )
+
 
 class TestGeminiEndpointNonStreaming:
     def test_call_llm_gemini_url_non_streaming_emits_events(self):
@@ -4182,6 +4193,62 @@ class TestToolCallArgumentsNormalization:
         body = captured["body"]
         assert body["stream"] is False
         assert "think" not in body
+
+    def test_build_ollama_payload_sets_keep_alive_and_caps_num_batch(self, monkeypatch):
+        """Compact contexts cap num_batch at 512 so iGPU backends do not OOM."""
+        monkeypatch.delenv("KCAA_OLLAMA_NUM_GPU", raising=False)
+        monkeypatch.delenv("KCAA_OLLAMA_THINK", raising=False)
+        monkeypatch.delenv("KCAA_COMPACT_PROMPT", raising=False)
+
+        compact = _make_client(context_tokens=6_144)
+        payload = compact._build_ollama_payload("sys", [], stream=True)
+        assert payload["keep_alive"] == "30m"
+        assert payload["options"]["num_ctx"] == 6_144
+        assert payload["options"]["num_batch"] == 512
+
+        large = _make_client(context_tokens=128_000)
+        large_payload = large._build_ollama_payload("sys", [], stream=False)
+        assert large_payload["keep_alive"] == "30m"
+        assert "num_batch" not in large_payload["options"]
+        assert "num_gpu" not in large_payload["options"]
+
+        with patch.dict(os.environ, {"KCAA_OLLAMA_NUM_GPU": "16"}):
+            igpu_payload = compact._build_ollama_payload("sys", [], stream=True)
+        assert igpu_payload["options"]["num_gpu"] == 16
+        assert "think" not in igpu_payload
+
+        with patch.dict(os.environ, {"KCAA_OLLAMA_THINK": "low"}):
+            think_payload = compact._build_ollama_payload("sys", [], stream=True)
+        assert think_payload["think"] == "low"
+
+        compact._tool_registry = {
+            "get_board_info": _fake_tool_def("get_board_info", "General board information."),
+            "add_zone": _fake_tool_def("add_zone", "Add a copper zone."),
+        }
+        with patch.dict(os.environ, {"KCAA_COMPACT_PROMPT": "1"}):
+            compact_sys = llm_client.build_system_prompt("ctx")
+            compact_tools = compact._build_tool_catalog_block()
+        assert len(compact_sys) < len(llm_client.build_system_prompt("ctx"))
+        assert compact_tools == "\n\n# Available tools\nget_board_info, add_zone"
+
+    def test_refresh_settings_updates_runtime_limits(self):
+        """Saving settings updates context and output limits without restart."""
+        client = _make_client(context_tokens=128_000)
+        client._settings.llm_context_tokens = 6_144
+        client._settings.llm_max_tokens = 1_024
+        client._settings.llm_compact_threshold = 0.85
+        client._settings.llm_compact_target_threshold = 0.65
+        client._settings.llm_keep_recent_turns = 2
+        client._settings.mcp_tool_timeout_seconds = 120
+
+        client.refresh_settings()
+
+        assert client._context_tokens == 6_144
+        assert client._max_tokens == 1_024
+        assert client._compact_threshold == 0.85
+        assert client._compact_target_threshold == 0.65
+        assert client._keep_recent_turns == 2
+        assert client._mcp_tool_timeout == 120
 
     def test_stream_ollama_uses_thinking_when_content_empty(self):
         """Issue #273: a model that answers only in ``message.thinking`` must

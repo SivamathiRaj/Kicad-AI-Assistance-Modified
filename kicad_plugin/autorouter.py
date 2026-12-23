@@ -178,6 +178,29 @@ def find_freerouting_jar() -> str | None:
     return None
 
 
+def find_java_executable() -> str:
+    """Return a Java 25+ executable if installed in standard paths, else ``"java"``."""
+    candidates: list[str] = []
+    local_root = os.path.join(os.path.expanduser("~"), ".local")
+    for base in (
+        local_root,
+        r"C:\Program Files\Eclipse Adoptium",
+        r"C:\Program Files\Java",
+        r"C:\Program Files\Microsoft",
+    ):
+        for pattern in ("jre-2[5-9]*", "jdk-2[5-9]*", "jre-3*", "jdk-3*"):
+            candidates.extend(
+                sorted(glob.glob(os.path.join(base, pattern, "bin", "java.exe")), reverse=True)
+            )
+            candidates.extend(
+                sorted(glob.glob(os.path.join(base, pattern, "*", "bin", "java.exe")), reverse=True)
+            )
+    for exe in candidates:
+        if os.access(exe, os.X_OK):
+            return exe
+    return "java"
+
+
 def _run_subprocess(
     dsn_path: str,
     ses_path: str,
@@ -213,7 +236,11 @@ def _run_subprocess(
     log.info("freerouting: using jar at %s", jar_path)
 
     cmd: list[str] = [
-        "java",
+        find_java_executable(),
+        "-Xms32m",
+        "-Xmx192m",
+        "-XX:+UseSerialGC",
+        "-XX:ReservedCodeCacheSize=32m",
         "-jar",
         jar_path,
         "-de",
@@ -225,10 +252,11 @@ def _run_subprocess(
         str(max_passes),
     ]
 
-    # Insert -dr flag after -jar if clearance was specified
+    # Insert -dr flag before -de if clearance was specified
     if clearance_mm is not None:
-        cmd.insert(3, str(clearance_mm))
-        cmd.insert(3, "-dr")
+        de_idx = cmd.index("-de")
+        cmd.insert(de_idx, str(clearance_mm))
+        cmd.insert(de_idx, "-dr")
         log.info("freerouting: using -dr %s mm", clearance_mm)
 
     cmd_str = " ".join(cmd)

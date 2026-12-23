@@ -140,3 +140,21 @@ class TestPluginSettingsSecurity:
         # Current behaviour: value is set without type validation
         loaded = PluginSettings.load(config_dir=str(tmp_path))
         assert loaded.server_port == "not_a_number"
+
+    def test_settings_dialog_includes_gemini_provider(self):
+        import ast
+        from pathlib import Path
+
+        src = Path(__file__).resolve().parents[3] / "kicad_plugin" / "ui" / "settings_dialog.py"
+        tree = ast.parse(src.read_text(encoding="utf-8"), filename=str(src))
+        assigns = {
+            t.id: ast.literal_eval(node.value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            for t in node.targets
+            if isinstance(t, ast.Name)
+            and t.id in ("_PROVIDERS", "_DEFAULT_MODELS", "_DEFAULT_BASE_URLS")
+        }
+        assert "gemini" in assigns["_PROVIDERS"]
+        assert assigns["_DEFAULT_MODELS"]["gemini"] == "gemini-3.5-flash-lite"
+        assert "generativelanguage.googleapis.com" in assigns["_DEFAULT_BASE_URLS"]["gemini"]

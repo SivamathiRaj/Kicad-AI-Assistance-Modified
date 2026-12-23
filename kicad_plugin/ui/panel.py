@@ -972,9 +972,12 @@ if _WX_AVAILABLE:
             menu_bar.Append(session_menu, "&Session")
 
             # Tools menu
+            self._menu_auto_arrange_id = wx.NewIdRef()
             self._menu_autoroute_id = wx.NewIdRef()
             self._menu_find_id = wx.NewIdRef()
             tools_menu = wx.Menu()
+            tools_menu.Append(self._menu_auto_arrange_id, "Auto Arrange Components\u2026")
+            tools_menu.Enable(self._menu_auto_arrange_id, False)
             tools_menu.Append(self._menu_autoroute_id, "Auto Route\u2026")
             tools_menu.Enable(self._menu_autoroute_id, False)
             tools_menu.AppendSeparator()
@@ -1026,6 +1029,7 @@ if _WX_AVAILABLE:
             self.Bind(wx.EVT_MENU, self._on_new_session, id=self._menu_new_session_id)
             self.Bind(wx.EVT_MENU, self._on_load_session, id=self._menu_load_session_id)
             self.Bind(wx.EVT_MENU, self._on_restart, id=self._menu_restart_id)
+            self.Bind(wx.EVT_MENU, self._on_auto_arrange, id=self._menu_auto_arrange_id)
             self.Bind(wx.EVT_MENU, self._on_autoroute, id=self._menu_autoroute_id)
             self.Bind(wx.EVT_MENU, self._on_find, id=self._menu_find_id)
             self.Bind(wx.EVT_MENU, self._on_check_for_updates, id=self._menu_check_updates_id)
@@ -1081,6 +1085,7 @@ if _WX_AVAILABLE:
             try:
                 if ok:
                     self._set_status("✅ Backend ready", self._C_OK)
+                    self.GetMenuBar().Enable(self._menu_auto_arrange_id, True)
                     self.GetMenuBar().Enable(self._menu_autoroute_id, True)
                     self._check_kicad_ipc_environment()
                     self._auto_save_pcb_on_open()
@@ -3506,26 +3511,19 @@ if _WX_AVAILABLE:
                 self._render_conversation()
                 return
             constraint_hint = ""
+            clearance_mm: float | None = None
             if board_path and os.path.isfile(board_path):
                 try:
-                    from kcaa.utils.pcb_design_rules import get_effective_design_rules_from_file
+                    from ..auto_placer import read_design_rules
 
-                    dr_result = get_effective_design_rules_from_file(board_path)
-                    if dr_result.get("success"):
-                        rules = dr_result.get("design_rules", {})
-                        min_clear = rules.get("min_clearance")
-                        min_track = rules.get("min_track_width")
-                        ce_clear = rules.get("copper_edge_clearance")
-                        parts = []
-                        if min_clear is not None:
-                            parts.append(f"Clearance: {min_clear} mm")
-                        if min_track is not None:
-                            parts.append(f"Min Track: {min_track} mm")
-                        if ce_clear is not None:
-                            parts.append(f"Edge Clearance: {ce_clear} mm")
-                        if parts:
-                            constraint_hint = "Board constraints: " + ", ".join(parts) + ".\n"
-                            log.info("autoroute: extracted constraints from %s", board_path)
+                    dr = read_design_rules(board_path, board)
+                    clearance_mm = dr.min_clearance
+                    constraint_hint = (
+                        f"Board constraints: Clearance: {dr.min_clearance} mm, "
+                        f"Min Track: {dr.min_track_width} mm, "
+                        f"Edge Clearance: {dr.copper_edge_clearance} mm.\n"
+                    )
+                    log.info("autoroute: extracted constraints from %s", board_path)
                 except Exception as exc:
                     log.warning("autoroute: failed to read design rules: %s", exc)
 
@@ -3672,7 +3670,177 @@ if _WX_AVAILABLE:
                 on_done=_routing_done,
                 on_progress=_progress,
                 ignore_nets=ignore_nets,
+                max_passes=150,
+                clearance_mm=clearance_mm,
             )
+
+        def _on_auto_arrange(self, event) -> None:
+            """Menu handler: Tools → Auto Arrange Components…"""
+            if self._busy:
+                wx.MessageBox(
+                    "Please wait for the current AI request to finish.",
+                    "Busy",
+                    wx.OK | wx.ICON_INFORMATION,
+                )
+                return
+
+            try:
+                import pcbnew as _pcbnew
+
+                board = _pcbnew.GetBoard()
+            except Exception:
+                board = None
+
+            if board is None:
+                self._append_entry(
+                    {
+                        "type": "status",
+                        "text": "⚠ No board is currently open. Open a .kicad_pcb file before running Auto Arrange.",
+                        "color_hex": self._C_WARN_HEX,
+                    }
+                )
+                self._render_conversation()
+                return
+
+            board_path = board.GetFileName()
+            if not board_path or not os.path.isfile(board_path):
+                self._append_entry(
+                    {
+                        "type": "status",
+                        "text": (
+                            "⚠ Auto Arrange needs the board saved to disk first: "
+                            f"{board_path or '(unsaved board)'}. Save the .kicad_pcb "
+                            "file, then retry."
+                        ),
+                        "color_hex": self._C_WARN_HEX,
+                    }
+                )
+                self._render_conversation()
+                return
+
+            from ..auto_placer import (
+                apply_arrangement_to_board,
+                arrange_components,
+                extract_board_bounds,
+                extract_board_footprints,
+                read_design_rules,
+            )
+
+            dr = read_design_rules(board_path, board)
+            footprints = extract_board_footprints(board)
+            if not footprints:
+                self._append_entry(
+                    {
+                        "type": "status",
+                        "text": "⚠ No footprints found on the board.",
+                        "color_hex": self._C_WARN_HEX,
+                    }
+                )
+                self._render_conversation()
+                return
+
+            dlg = wx.Dialog(self, title="Auto Arrange Components", size=(420, 290))
+            vbox = wx.BoxSizer(wx.VERTICAL)
+            info = wx.StaticText(
+                dlg,
+                label=(
+                    f"Design rules: Clearance {dr.min_clearance} mm | "
+                    f"Edge {dr.copper_edge_clearance} mm | Min Track {dr.min_track_width} mm\n"
+                    f"Footprints detected: {len(footprints)}"
+                ),
+            )
+            vbox.Add(info, 0, wx.ALL | wx.EXPAND, 10)
+
+            grid_sizer = wx.FlexGridSizer(cols=2, hgap=8, vgap=6)
+            grid_sizer.AddGrowableCol(1, 1)
+            grid_sizer.Add(
+                wx.StaticText(dlg, label="Placement grid (mm):"), 0, wx.ALIGN_CENTER_VERTICAL
+            )
+            grid_ctrl = wx.Choice(dlg, choices=["0.5", "1.0", "1.27"])
+            grid_ctrl.SetSelection(0)
+            grid_sizer.Add(grid_ctrl, 1, wx.EXPAND)
+
+            grid_sizer.Add(
+                wx.StaticText(dlg, label="Courtyard gap (mm):"), 0, wx.ALIGN_CENTER_VERTICAL
+            )
+            gap_ctrl = wx.SpinCtrlDouble(
+                dlg, min=0.0, max=10.0, inc=0.1, initial=dr.courtyard_gap_mm
+            )
+            gap_ctrl.SetDigits(2)
+            grid_sizer.Add(gap_ctrl, 1, wx.EXPAND)
+            vbox.Add(grid_sizer, 0, wx.LEFT | wx.RIGHT | wx.EXPAND, 10)
+
+            clear_tracks_cb = wx.CheckBox(dlg, label="Clear existing tracks/vias before arranging")
+            clear_tracks_cb.SetValue(len(board.GetTracks()) > 0)
+            vbox.Add(clear_tracks_cb, 0, wx.ALL, 10)
+
+            outline_cb = wx.CheckBox(dlg, label="Create/resize Edge.Cuts outline to fit parts")
+            outline_cb.SetValue(True)
+            vbox.Add(outline_cb, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
+            btn_sizer = dlg.CreateStdDialogButtonSizer(wx.OK | wx.CANCEL)
+            vbox.Add(btn_sizer, 0, wx.ALL | wx.EXPAND, 8)
+            dlg.SetSizer(vbox)
+
+            if dlg.ShowModal() != wx.ID_OK:
+                dlg.Destroy()
+                return
+
+            grid_mm = float(grid_ctrl.GetStringSelection())
+            gap_mm = gap_ctrl.GetValue()
+            clear_tracks = clear_tracks_cb.GetValue()
+            ensure_outline = outline_cb.GetValue()
+            dlg.Destroy()
+
+            from ..llm_client import call_mcp_tool
+
+            _backup_path, snapshot_error = _take_autoroute_snapshot(
+                board_path,
+                self._server_mgr.base_url,
+                call_mcp_tool,
+                self._state_path(),
+            )
+            if snapshot_error:
+                self._append_entry(
+                    {
+                        "type": "status",
+                        "text": f"⚠ {snapshot_error}",
+                        "color_hex": self._C_WARN_HEX,
+                    }
+                )
+                self._render_conversation()
+                return
+
+            bounds = extract_board_bounds(board)
+            result = arrange_components(
+                footprints,
+                dr,
+                board_bounds=bounds,
+                grid_mm=grid_mm,
+                courtyard_gap_mm=gap_mm,
+                resize_outline_if_needed=ensure_outline,
+            )
+            moved = apply_arrangement_to_board(
+                board,
+                result,
+                clear_tracks=clear_tracks,
+                ensure_outline=ensure_outline,
+            )
+            self._append_entry(
+                {
+                    "type": "status",
+                    "text": (
+                        f"✅ Auto Arrange finished: moved {moved} footprint(s) "
+                        f"(gap={result.courtyard_gap_mm:.2f} mm, "
+                        f"edge_clearance={dr.copper_edge_clearance:.2f} mm, "
+                        f"HPWL {result.hpwl_before:.1f} → {result.hpwl_after:.1f} mm, "
+                        f"crossings {result.crossings_before} → {result.crossings_after}, "
+                        f"collisions={result.collision_count})."
+                    ),
+                    "color_hex": self._C_OK_HEX,
+                }
+            )
+            self._render_conversation()
 
         def _on_autoroute_done(
             self,
@@ -3699,11 +3867,20 @@ if _WX_AVAILABLE:
 
                         board = _pcbnew.GetBoard()
                         _pcbnew.ImportSpecctraSES(board, ses_path)
+                        board.BuildConnectivity()
+                        tracks = list(board.GetTracks())
+                        via_count = sum(1 for t in tracks if t.Type() == _pcbnew.PCB_VIA_T)
+                        seg_count = len(tracks) - via_count
+                        unconnected = board.GetConnectivity().GetUnconnectedCount(False)
                         board.SetModified()
                         file_name = board.GetFileName()
                         if file_name:
                             board.Save(file_name)
                         _pcbnew.Refresh()
+                        message = (
+                            f"FreeRouting completed: {seg_count} track segment(s), "
+                            f"{via_count} via(s), {unconnected} unconnected pad(s)."
+                        )
                     except Exception as exc:
                         success = False
                         message = f"SES import failed: {exc}"
@@ -3756,6 +3933,8 @@ if _WX_AVAILABLE:
             if dlg.ShowModal() == wx.ID_OK:
                 if dlg.apply_to(self._settings):
                     self._settings.save()
+                    if self._llm_client is not None:
+                        self._llm_client.refresh_settings()
             dlg.Destroy()
 
         # ------------------------------------------------------------------ #

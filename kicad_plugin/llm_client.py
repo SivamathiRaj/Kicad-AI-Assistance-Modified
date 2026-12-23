@@ -1679,9 +1679,26 @@ _PROMPT_SKILL_CATALOG = _build_skill_catalog_block()
 if _PROMPT_SKILL_CATALOG:
     _PROMPT_PCB = _PROMPT_PCB + "\n\n" + _PROMPT_SKILL_CATALOG
 
+_COMPACT_SYSTEM_RULES = """\
+You are a KiCad assistant — modest, cautious, and proactive.
+- Briefly share your plan before edits; pause and ask the user on unexpected tool errors.
+- Edit via MCP tools; never call save_project_version, reload_kicad, check_kicad_ipc_connection, or save_document unless asked.
+- Coordinates: mm, +X right, +Y DOWN; rotation CCW (0/90/180/270 schematic; 1.27 mm schematic grid; A4 default).
+- Before spatial edits: call extract_schematic_netlist / get_schematic_sheet_info (schematic) or get_board_info + list_footprints (PCB); check clearances with get_footprint_bbox.
+- Always pass absolute schematic_path / pcb_path from the context block. Never invent coordinates.
+- Workflow guides: call list_skills() or get_skill(name) (routing->pcb-routing, placement->pcb-placement/schematic-placement, DRC->drc-rules, wiring->schematic-wiring, symbol->symbol-edit/symbol-library, geometry->pcb-outline/pcb-zone, footprint->pcb-footprint-library, query->pcb-query, sheet->sheet-management).
+- Tools below are callable immediately; use get_tool_schema(tools=[...]) to inspect params or enable_tool(tools=[...]) for repeated calls.\
+"""
+
+
+def _use_compact_prompt() -> bool:
+    return os.environ.get("KCAA_COMPACT_PROMPT", "").strip().lower() in ("1", "true", "yes")
+
 
 def build_system_prompt(context_block: str) -> str:
     """Assemble the system prompt with both schematic and PCB sections."""
+    if _use_compact_prompt():
+        return _COMPACT_SYSTEM_RULES + "\n\n" + context_block
     return _PROMPT_HEADER + _PROMPT_SCHEMATIC + "\n" + _PROMPT_PCB + "\n\n" + context_block
 
 
@@ -2048,15 +2065,7 @@ class LLMClient:
             if config_dir
             else project_state.state_file_from_env()
         )
-        self._context_tokens: int = getattr(settings, "llm_context_tokens", 128_000)
-        self._compact_threshold: float = getattr(settings, "llm_compact_threshold", 0.70)
-        self._compact_target_threshold: float = getattr(
-            settings, "llm_compact_target_threshold", 0.49
-        )
-        self._keep_recent_turns: int = getattr(settings, "llm_keep_recent_turns", 4)
-        self._max_tokens: int = getattr(settings, "llm_max_tokens", 0)
-        # Per-call wall-clock deadline for MCP tool calls (issue #176).
-        self._mcp_tool_timeout: float = getattr(settings, "mcp_tool_timeout_seconds", 300)
+        self.refresh_settings()
         self._history: list[dict[str, Any]] = []
         # Tool schema management: full catalog cached per session; only
         # explicitly enabled schemas are sent, in stable catalog order, so the
@@ -2073,6 +2082,17 @@ class LLMClient:
         # One-shot context-window diagnostics (issue #129).
         self._fixed_overhead_warned: bool = False
         self._budget_warned: bool = False
+
+    def refresh_settings(self) -> None:
+        """Reload mutable runtime limits from ``self._settings`` without restarting."""
+        self._context_tokens = getattr(self._settings, "llm_context_tokens", 128_000)
+        self._compact_threshold = getattr(self._settings, "llm_compact_threshold", 0.70)
+        self._compact_target_threshold = getattr(
+            self._settings, "llm_compact_target_threshold", 0.49
+        )
+        self._keep_recent_turns = getattr(self._settings, "llm_keep_recent_turns", 4)
+        self._max_tokens = getattr(self._settings, "llm_max_tokens", 0)
+        self._mcp_tool_timeout = getattr(self._settings, "mcp_tool_timeout_seconds", 300)
 
     def reset(self) -> None:
         """Clear conversation history, enabled-tool set, and one-shot warnings.
@@ -3410,6 +3430,8 @@ class LLMClient:
         registry = self._tool_registry or {}
         if not registry:
             return ""
+        if _use_compact_prompt():
+            return "\n\n# Available tools\n" + ", ".join(registry.keys())
         lines = []
         for tname, tdef in registry.items():  # registration order
             # First non-empty docstring line doubles as the summary; blank
@@ -3861,11 +3883,9 @@ class LLMClient:
         if isinstance(user_message, dict) and user_message.get("kind") == "tool_direct":
             return self._run_tool_direct(user_message, on_tool_call, cancel_event)
 
-        system = (
-            build_system_prompt(context_block)
-            + self._build_tool_catalog_block()
-            + _TOOL_LOADING_PROMPT
-        )
+        system = build_system_prompt(context_block) + self._build_tool_catalog_block()
+        if not _use_compact_prompt():
+            system += _TOOL_LOADING_PROMPT
         content = self._build_user_content(user_message, images)
         self._history.append({"role": "user", "content": content})
         tools_est = self._enabled_tools_est_tokens() + len(json.dumps(_META_TOOL_DEFS)) // 4
@@ -4351,7 +4371,7 @@ class LLMClient:
         non-streaming fallback here; _call_openai is used only by callers
         that do not provide on_stream_event (e.g. history compaction).
         """
-        base = self._settings.llm_base_url or "https://api.openai.com"
+        base = self._openai_base_url()
         url = self._openai_endpoint_url(base)
 
         messages = [{"role": "system", "content": system}] + [
@@ -4551,6 +4571,44 @@ class LLMClient:
             out.append(converted)
         return out
 
+    def _build_ollama_payload(
+        self, system: str, tools: list[dict], *, stream: bool
+    ) -> dict[str, Any]:
+        """Build the ``/api/chat`` JSON body for Ollama streaming and non-streaming calls."""
+        messages = [{"role": "system", "content": system}] + self._ollama_messages()
+        options: dict[str, Any] = {"num_ctx": self._context_tokens}
+        # Cap prompt batch size for compact windows so iGPU / Vulkan backends
+        # (e.g. Intel Iris Xe) do not OOM allocating multi-GB scratch buffers.
+        if self._context_tokens <= 16_384:
+            options["num_batch"] = 512
+        num_gpu_env = os.environ.get("KCAA_OLLAMA_NUM_GPU", "").strip()
+        if num_gpu_env:
+            try:
+                num_gpu_val = int(num_gpu_env)
+            except ValueError:
+                log.warning("Ignoring invalid KCAA_OLLAMA_NUM_GPU=%r", num_gpu_env)
+            else:
+                if num_gpu_val >= 0:
+                    options["num_gpu"] = num_gpu_val
+        if self._max_tokens > 0:
+            options["num_predict"] = self._max_tokens
+        payload: dict[str, Any] = {
+            "model": self._settings.llm_model,
+            "messages": messages,
+            "tools": tools or None,
+            "stream": stream,
+            "keep_alive": "30m",
+            "options": options,
+        }
+        think_env = os.environ.get("KCAA_OLLAMA_THINK", "").strip().lower()
+        if think_env in ("low", "medium", "high"):
+            payload["think"] = think_env
+        elif think_env == "false":
+            payload["think"] = False
+        elif think_env == "true":
+            payload["think"] = True
+        return payload
+
     def _stream_ollama(self, system: str, tools: list[dict], on_stream_event) -> dict[str, Any]:
         """Call Ollama native API with streaming enabled.
 
@@ -4561,16 +4619,7 @@ class LLMClient:
         base = (self._settings.llm_base_url or "http://localhost:11434").rstrip("/")
         url = f"{base}/api/chat"
 
-        messages = [{"role": "system", "content": system}] + self._ollama_messages()
-        payload_dict: dict[str, Any] = {
-            "model": self._settings.llm_model,
-            "messages": messages,
-            "tools": tools or None,
-            "stream": True,
-            "options": {"num_ctx": self._context_tokens},
-        }
-        if self._max_tokens > 0:
-            payload_dict["options"]["num_predict"] = self._max_tokens
+        payload_dict = self._build_ollama_payload(system, tools, stream=True)
         payload = json.dumps(payload_dict).encode()
         headers = {"Content-Type": "application/json"}
 
@@ -4935,12 +4984,22 @@ class LLMClient:
             headers["x-api-key"] = self._settings.llm_api_key
         return headers
 
+    _GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+
+    def _openai_base_url(self) -> str:
+        """Return the base URL for OpenAI-compatible providers (including Gemini)."""
+        if self._settings.llm_base_url:
+            return self._settings.llm_base_url
+        if (self._settings.llm_provider or "").strip().lower() == "gemini":
+            return self._GEMINI_DEFAULT_BASE_URL
+        return "https://api.openai.com"
+
     def _is_gemini_endpoint(self) -> bool:
-        """True when the configured base URL targets Google's OpenAI-compatible
-        endpoint (generativelanguage.googleapis.com). Detection is URL-based
-        rather than provider-tagged because the SSE bugs this works around (see
-        _call_llm) belong to Google's compat layer, not to any local provider
-        label. An empty base URL (default OpenAI endpoint) is not Gemini."""
+        """True when provider is ``gemini`` or the configured base URL targets
+        Google's OpenAI-compatible endpoint (generativelanguage.googleapis.com).
+        Used by _call_llm to skip Google's buggy OpenAI-compat SSE path."""
+        if (self._settings.llm_provider or "").strip().lower() == "gemini":
+            return True
         base = (self._settings.llm_base_url or "").rstrip("/")
         return "generativelanguage.googleapis.com" in base
 
@@ -5029,7 +5088,7 @@ class LLMClient:
         }
 
     def _call_openai(self, system: str, tools: list[dict]) -> dict[str, Any]:
-        base = self._settings.llm_base_url or "https://api.openai.com"
+        base = self._openai_base_url()
         url = self._openai_endpoint_url(base)
         payload = self._openai_payload(system, tools, stream=False)
         headers = self._openai_headers()
@@ -5126,16 +5185,7 @@ class LLMClient:
         base = (self._settings.llm_base_url or "http://localhost:11434").rstrip("/")
         url = f"{base}/api/chat"
 
-        messages = [{"role": "system", "content": system}] + self._ollama_messages()
-        payload_dict: dict[str, Any] = {
-            "model": self._settings.llm_model,
-            "messages": messages,
-            "tools": tools or None,
-            "stream": False,
-            "options": {"num_ctx": self._context_tokens},
-        }
-        if self._max_tokens > 0:
-            payload_dict["options"]["num_predict"] = self._max_tokens
+        payload_dict = self._build_ollama_payload(system, tools, stream=False)
         payload = json.dumps(payload_dict).encode()
         headers = {"Content-Type": "application/json"}
 
