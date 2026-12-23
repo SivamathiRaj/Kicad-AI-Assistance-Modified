@@ -1,0 +1,351 @@
+# PCB Routing Guide
+
+The KiCad MCP server provides a **PNS router** that connects two pads
+with an obstacle-avoiding track; the default ``"shove"`` strategy
+*pushes* blocking movable tracks out of the way (whole line, pad-
+anchored endpoints pinned) when a detour alone cannot clear the
+corridor.  It is exposed through the `pcb_route_pad_to_pad` MCP tool.
+
+## Single-layer routing
+
+```python
+await pcb_route_pad_to_pad(
+    pcb_path="/path/to/board.kicad_pcb",
+    ref_a="R1", pad_a="2",
+    ref_b="C1", pad_b="2",
+    net="VCC",
+    width=0.5,                      # optional; uses netclass track width if omitted
+    options={"layer_hint": "F.Cu"}, # optional; preferred layer for thru-hole pads
+)
+```
+
+Interface v3: the VLM control knobs — ``waypoints``, ``dry_run`` — are
+top-level parameters (defaults ``None`` / ``False``); board-stable
+config and rare tweaks (``layer_hint``, ``via_pairs``,
+``turn_penalty``) bundle into ``options``.  The strategy is fixed:
+``"shove"`` (the walkaround-only variant and the ``strategy`` /
+``corner_mode`` / ``clearance`` / via-size / ``grid_resolution``
+parameters were removed 2026-10-10 — corner shape is fixed mitered45,
+and clearance/via sizes resolve from the board's design rules and
+netclasses).
+
+The router walks the pad-exit points of `R1.2` and `C1.2` and A*'s a
+visibility graph over the obstacle-free regions.  The track is added
+to the board on the same layer as the source pad.  Obstacles include:
+
+* Same-net tracks are *not* obstacles (you are extending them).
+* Footprint courtyards for components other than the two endpoints.
+* Existing tracks of *other* nets.
+* Keepout zones on the active layer.
+
+A track *displaced* by the shove stage is foreign to the route's own
+net: it must keep full DRC clearance from every piece of route-net
+copper (pads — including the route's endpoint pads — tracks, and vias),
+so a shove can never land it on the route it is clearing a path for.
+Such a displacement is re-audited before the route is returned; if no
+clean displacement exists the route detours or fails loudly.
+
+Only copper on the requested routing layer blocks a single-layer route;
+copper on other layers is a parallel plane and is ignored.  The board
+bounds check exempts the two endpoint pads' rectangles: a pad whose
+copper straddles the board edge (edge-mounted connectors) is a legal
+terminus, even though the track must otherwise stay inside the
+Edge.Cuts outline.  The outline includes Edge.Cuts profiles drawn
+*inside* footprints — an edge-mounted connector (e.g. a card bay)
+describes the notch it sits in with its own Edge.Cuts items, and that
+region is real board area, so tracks may run into it.
+
+## Multi-layer routing (via insertion)
+
+If the source and destination pads are on different copper layers (e.g.
+an SMD pad on F.Cu and an SMD pad on In1.Cu), the router inserts vias to
+reach the destination.  Specify the via layer pairs the router is
+allowed to use:
+
+```python
+await pcb_route_pad_to_pad(
+    pcb_path="/path/to/board.kicad_pcb",
+    ref_a="R1", pad_a="2",
+    ref_b="U1", pad_b="5",
+    net="VCC",
+    options={"via_pairs": (("F.Cu", "B.Cu"), ("B.Cu", "In1.Cu"))},
+)
+```
+
+Layer selection is automatic: SMD/connect pads use their fixed layer;
+thru-hole pads (`*.Cu`) pick a shared copper layer, preferring the
+`options["layer_hint"]` value when it is valid.  When both pads are
+thru-hole and share a layer, the route stays on a single layer (no
+vias).
+
+### Response shape
+
+The tool returns a dict with these keys (in addition to the keys for
+the single-layer case):
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `via_count` | `int` | Number of vias written to the board. |
+| `vias` | `list[dict]` | Each dict has `x`, `y`, `diameter`, `drill`, `layers` (`[from, to]`), and `net`. |
+| `layers_used` | `list[str]` | Ordered, deduplicated list of layers the path traversed. |
+
+### Via cost
+
+The default via cost is `2.0 + 0.5 * n` millimetres, where `n` is the
+number of vias the route has already taken.  A two-via path costs
+`2.0 + 2.5 = 4.5 mm` of via overhead.  This biases the router toward
+fewer-layer solutions when both are viable.
+
+### Adding vias
+
+Use ``pcb_add_vias`` to drop one or more through-hole vias.  Pass a
+single-element list for a one-off via, or many for ground-plane
+stitching / fan-out.  All vias are written in a single PCB rewrite
+with one ``.bak`` covering the whole batch.
+
+```python
+# Single via
+await pcb_add_vias(
+    pcb_path="/path/to/board.kicad_pcb",
+    vias=[{"x": 40.0, "y": 25.0, "net": "GND"}],
+)
+
+# Many vias (ground stitching / fan-out)
+await pcb_add_vias(
+    pcb_path="/path/to/board.kicad_pcb",
+    vias=[
+        {"x": 30.0, "y": 35.0, "net": "VCC"},
+        {"x": 40.0, "y": 35.0, "net": "GND", "diameter": 1.0, "drill": 0.5},
+        {"x": 50.0, "y": 35.0, "net": "GND", "layers": ("F.Cu", "In1.Cu")},
+    ],
+)
+```
+
+Each descriptor accepts optional ``diameter`` (default 0.8), ``drill``
+(default 0.4), ``layers`` (default ``("F.Cu", "B.Cu")``); only
+``x``, ``y`` and ``net`` are required.  An empty list is a no-op (no
+write, no backup).  An invalid descriptor (missing ``net``,
+non-numeric coordinate, etc.) rejects the *whole* batch and leaves
+the file untouched.
+
+#### Pre-flight checks
+
+Before any write, every via is checked against:
+
+* the matching ``.kicad_pro`` — the via's ``net`` must resolve to a
+  netclass (or fall back to ``Default``), and the requested
+  ``diameter`` / ``drill`` must not exceed that class.  Missing
+  ``.kicad_pro`` is a hard error: there is no silent skip.
+* the project-level DRC rules in ``board.design_settings.rules`` —
+  ``min_via_size`` and ``min_through_drill`` are lower bounds on the
+  via dimensions; ``min_via_annular_width`` is the lower bound on
+  ``(diameter - drill) / 2``; ``min_clearance`` is the minimum
+  copper-to-copper distance (the via pad ring is buffered by this
+  before the collision check); ``hole_to_hole_min`` is the minimum
+  centre-to-centre distance between this via's hole and every
+  existing via's hole (and every other via in the same batch);
+  ``copper_edge_clearance`` keeps the via's centre inside the board
+  outline.
+* the board geometry — the via's pad ring must not overlap any
+  footprint courtyard, other-net track/via, or zone keepout, and
+  must stay inside the board outline with the configured
+  ``copper_edge_clearance``.
+
+Any violation rejects the whole batch and leaves the file
+untouched.  The error response includes a `violations` array with
+`index` (the position in the input list), `kind`, and `message`
+fields per violation, plus a single concatenated `error` string
+for the human-readable summary.
+
+## Concurrency, cancellation, and per-board serialization
+
+Routing is CPU-bound: a hard route can take tens of seconds.  The
+streamable-http server therefore runs the router on a worker thread
+(`asyncio.to_thread`), not on the event loop.  While a route computes,
+the same session (and other sessions) can keep calling fast tools —
+`get_ratsnest`, board queries, renders — and they answer normally.
+Failure-evidence rendering also runs in that worker, serialized with
+all other matplotlib renders (see below).
+
+The write path: reload the board (`load_pcb`), append
+segments/arcs/vias, apply shoves, and save with the usual `.bak`.
+`load_pcb` and the load-time fingerprint run together in the dedicated
+**board-I/O pool** (`board-io`, `max_workers=4`; `_load_with_identity`:
+load first, then hash the file).  This pool is separate from the routing
+default executor: a finished route must not queue its typical
+(sub-second to a few seconds) board load behind other sessions' long
+routes.  The per-board lock is held
+across the whole write path.
+
+The pre-load fingerprint awaits are **early-exit checks only**: another
+coroutine on the same loop may write the board while they wait.  The
+correctness guarantee is the **synchronous final check** on the event-loop
+thread, executed after the new copper is assembled and immediately before
+`save_pcb`, with no `await` between them.  A same-loop coroutine writer
+therefore has no insertion point after that hash; a marker written during
+the load await makes the final digest differ and the route returns
+`{"error": "board changed during routing; nothing written"}` with no
+`.bak`.
+
+Costs (ranges across repeated runs, measured on a ZFS scratch directory;
+node counts are top-level S-expression nodes):
+
+| board | nodes | `load_pcb` | `save_pcb` | final hash |
+|---|---:|---|---|---|
+| test fixture (5 KB, in-repo) | 13 | 1.8-7.4 ms | 10.5-150.7 ms | 0.05-0.10 ms |
+| real board (474 KB / 463 KiB, external) | 421 | 171-266 ms | 234-266 ms (ZFS) | 1.06-1.25 ms |
+| synthetic (6.1 MB, generated) | 70,013 | 3.33-3.48 s | 4.08-4.40 s | 14.7-15.3 ms |
+
+The fixture row is reproducible from this repo.  The 474 KB row is an
+external real board and the 6.1 MB row is a generated 70k-segment board;
+they are not in the test fixtures.  `save_pcb` is filesystem- and
+fsync-jitter-sensitive: the fixture ranged 10.5-150.7 ms, and the 474 KB
+board measured 234-266 ms on ZFS vs 322-342 ms on ext4.  Treat these as
+observed ranges, not fixed promises.  `load_pcb` runs in the board-I/O pool; `save_pcb` still runs on
+the event loop (pre-existing behaviour), and the final hash shares that
+synchronous segment, so the loop stall at the write is the final-hash time
+plus the save time — e.g. roughly 4.1-4.4 s for the 6.1 MB synthetic
+board.  The loop can also see GIL time from the parse while the load
+worker runs.
+
+Remaining TOCTOU window: another OS thread or process can write during
+the final hash itself or after it and before `save_pcb` finishes (a few
+milliseconds to seconds depending on board size), and board-writing tools
+other than routing do not take the per-board lock.  In particular, an
+atomic `os.replace` can land after the final check's `open()` but before
+its read completes, so the check can still return the old digest; the
+window starts *during* the final read, not only after it returns.  This
+is an upper bound, not a complete multi-writer elimination.
+
+**Per-board serialization.** Two routes on the *same* board are
+serialized: the second waits until the first has finished computing
+*and* written its copper, so it always routes against the file that
+contains the first route's tracks.  This is per process: two MCP server
+processes routing the same board still race with each other.  Two
+routes on *different* boards run concurrently on separate worker
+threads, bounded by the asyncio default executor (`min(32, CPU+4)`
+threads).  The lock is keyed by the canonical real path of the
+`.kicad_pcb`.  If a route is cancelled, ownership of the lock passes to
+the scheduled worker.  The worker future is shielded from the request
+cancellation, so even a route cancelled while its thread is still
+*queued* starts eventually, sees the already-set token at its first
+checkpoint, exits, and releases the lock from its `finally`.  The lock
+therefore stays held until that worker actually stops (never released
+under a still-running route), and a later same-board route cannot start
+underneath it.  If the executor is saturated the queued worker releases
+as soon as it gets a thread.
+
+**Cancellation.** A client disconnect or an MCP
+`CancelledNotification` cancels the request; the handler raises the
+cancel token, and the worker stops at its next checkpoint.  Checkpoints
+cover candidate/via-pair retries, `build_world_model` (every 64
+processed items) and the same-net pad scan (per item), obstacle
+inflation, A* expansion (time-gated every ~10 ms), grid-map
+rasterisation (including the gx inner loop), its board fence, walkaround
+iterations, lane probing, shove rounds, shove track-chain merging
+(measured max gap 15.7 ms over a 3.4 s 1500-segment merge), Dijkstra
+heap pops, visibility-graph chunks, via checks, and every
+post-processing pass.
+
+Checkpoint budget by path (same 4-core machine, under load):
+
+* Normal routes (coarse 0.5 mm hierarchy grids, fixture/postprocess
+  work): the board-sized budget route measured **53 ms** (pre-fix:
+  407 ms); the 100 ms headline applies here.
+* 0.1 mm grid build (800×600 mm, 48 M cells, bytearray): first
+  checkpoint 0 ms, adjacent max **11 ms**, cancellation delay
+  **11-12 ms** at 0.2 s / 1.0 s; total build 6.6 s.
+* Board-sized 0.1 mm `shortcut_path` / `snap_to_45_path_safe`: first
+  checkpoint 0 ms, adjacent max **19.4-20.4 ms** (measured with a
+  780 mm-long obstacle on the board-sized fixture; still <50 ms).
+* These are measured values and regression guards, not universal SLOs:
+  `test_route_cancel_budget.py` enforces `max_gap < 150 ms` only for an
+  adjacent-pad route across a board-sized bbox, and
+  `test_cancel_pns_returns_within_budget` enforces cancel-to-return
+  `< 150 ms` for a small PNS route.  A* is not covered by either budget;
+  large A* keeps the ~0.2 s resize stalls / up to ~0.65-0.70 s delay
+  described below.
+* A* search larger than ~1 M expanded states: a CPython dict/set resize
+  inside one expansion stalls a single iteration for **~0.2 s
+  (measured 188-197 ms)**; with several resizes the worst observed
+  cancellation delay is **~0.65-0.70 s** (2040×1340, g_score/parent
+  reaching 5.59 M entries, ~22-24 s total).  This is an uncancellable
+  container operation; it is deliberately **not** fixed with
+  preallocated arrays (hundreds of MB) in this change.
+
+A cancelled route never writes the board and never creates a `.bak`;
+the client observes the request as cancelled (no tool payload
+arrives).  A cancellation that arrives while the handler waits for the
+per-board lock propagates immediately without leaking the lock.  A
+cancellation delivered while the handler awaits the route discards even
+a just-finished result and writes nothing.
+
+**Matplotlib renders are serialized process-wide.** pyplot's figure
+manager and rcParams are global, so `render_board`, `render_route_attempt`
+(including failure evidence from a routing worker) share one process-wide
+`RLock` for the whole figure lifetime.  `render_board` is itself called
+through `asyncio.to_thread` from `export_pcb_layer_image`, so waiting for
+that lock happens in a worker: a failure render blocks other renders,
+never the event loop.
+
+**Known limitation.** Only the routing tool takes the per-board lock;
+the other board-writing tools do not.  Editing the same board while a
+route is computing is therefore not serialized against it.  The stale
+snapshot check above refuses the write in that case.  A shove
+displacement whose original track is no longer present in the freshly
+loaded board is skipped, so a concurrent deletion cannot be resurrected.
+The route geometry itself is based on the board snapshot taken when the
+request started — a pad moved mid-route is not seen until the next
+routing call.
+
+**Transport coverage.** Cancellation is exercised end-to-end through a
+FastMCP in-memory session close (the analogue of a streamable-HTTP
+disconnect).  fastmcp's client does *not* send `notifications/cancelled`
+when a caller merely cancels its own task, so a client that keeps the
+connection open and walks away is not covered by any server-side signal.
+
+## Failure modes
+
+| Failure | Meaning |
+| --- | --- |
+| `RouteFailure: Pad <ref>/<pad> not found` | No pad with that name exists on the footprint.  A pad that exists but has no copper on the requested layer fails with the layer-naming error below instead. |
+| `RouteFailure: Pad <ref>/<pad> has no copper shape on layer '<layer>'` | The pad exists, but no same-named pad has a copper shape on the requested layer. |
+| `RouteFailure: No obstacle-avoiding path from <a> to <b> across layers [...]` | No combination of exit points / via transitions yields a clear path.  Check obstacles and via pairs. |
+| `RouteFailure: Via at (x, y) would extend outside the board` | At least one via pad does not fit inside the Edge.Cuts board outline.  Move the route or shrink the board. |
+| `RouteFailure: Final DRC check failed ... comes within <d> mm of pad <ref>.<pad> (net <net>)` | The final audit found route copper closer than the required clearance.  Pad identities (`ref.number`) make the offender locatable; the route's own terminal pads are exempt by identity (regardless of their net metadata), and only the instance touching the route endpoint. |
+
+The tool returns `{"error": "..."}` on any of the above; the board
+file is **not** modified on failure.  When the router has the failed
+polyline, the response also carries `failed_path` (a list of
+`{"x": ..., "y": ...}` points) for inspection — it is never written to
+the board or backed up.
+
+A footprint may declare several pads with the same name — edge-connector
+fingers sharing a net, e.g. a micro:bit edge connector exposing several
+`3v3` pads (SMD fingers plus one thru-hole pad).  The router resolves
+the pad by the requested layer: routing to `U11/3v3` on `B.Cu` targets
+the same-named pad whose copper is actually on `B.Cu` (typically the
+thru-hole pad), not merely the first occurrence in the footprint.  A
+thru-hole pad's center is a valid track terminus — the plated barrel
+carries the connection.
+
+### Same-net pad copper and drill holes
+
+The world model drops same-net pad copper entirely (the route must be
+able to land on its own endpoint pads).  The router re-adds every
+same-net pad as a transit obstacle on the copper layers it covers so
+the track never overlaps other same-net pad copper — it terminates on
+the endpoint pad only and connects to other same-net pads by separate
+tracks later.  Buffer is ``width/2 + clearance``: the track edge must
+keep a full clearance gap from the pad copper, same as for any other
+obstacle.  If this makes the route impossible at the requested width,
+that is the correct answer — try a narrower track.  The two endpoint
+pads are exempt on their own terminal layers so the track can
+start/end at their centres; a same-net thru-hole pad's drill hole is
+covered by its pad-copper obstacle (non-endpoint pads), so a track
+never crosses a hole the drill physically severs.
+
+Vias must never land on any same-net pad face (a DFM defect: solder
+wicking, annular-ring breakout).  Via-forbidden zones cover **every**
+same-net pad, not just the two endpoint pads — a multi-layer route's
+vias are kept off all same-net fingers and annuli.

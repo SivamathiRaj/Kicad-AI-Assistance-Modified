@@ -1,0 +1,773 @@
+# KiCad MCP Plugin — Tool Contract (Schematic/Symbol Surface)
+
+> **Scope:** This document defines the tool contract for the plugin's schematic/symbol editing surface. It is not an exhaustive list of the plugin profile: some registered schematic/symbol tools have no contract here (e.g. `place_symbol_relative`, `rename_symbol`, `check_reference_conflicts`), and `get_project_structure` and `run_drc_check` are exposed by the profile but sit outside §1. Later milestones added PCB library, PCB editing, query, routing, zones, placement and groups; hierarchical sheets; no-connect flags; DRC/ERC; versioning; skills; layer export; KiCad IPC — those are documented in the README and are outside §3. The symbol/footprint library-management tools were also added after milestone 1 and *are* covered here (§1, §3.3).
+
+---
+
+## Naming conventions
+
+- **Path validation (ERC/subprocess surface only):** `run_erc` — and any tool that goes through `SecureSubprocessRunner` — requires its file, output-directory and working-directory arguments to resolve, after `realpath` (so `..` and symlinks included), **inside the open project or one of the KiCad directories** (the KiCad user directory, the symbol/footprint/third-party directories, `KICAD_SEARCH_PATHS`). The server's process working directory is not a trust root, and under the plugin it is the plugin data directory. Paths outside those roots are rejected with an `outside trusted directories` error. Other tools do **not** validate path arguments yet.
+- A `library_` prefix means a **definition inside a library**: `get_library_symbol`, `get_library_symbol_pins`, `get_library_footprint`, `search_library_symbols`, `search_library_footprints`, `list_library_symbols`, `list_library_footprints`. These take `library_name` plus the object name and **never return placement**.
+- No prefix means an **object placed on a board or in a schematic**. Reference-addressed tools take `pcb_path` / `schematic_path` plus `references[]`: `get_footprint`, `get_footprint_bbox`, `list_symbol_properties`. `list_footprints` instead takes `pcb_path` plus an optional `ref_prefix` and lists matching footprints.
+- `extract_schematic_netlist` returns the whole netlist, and with it the placement (`position`, `rotation`, `body_bbox`) of **every** symbol placed in a schematic (`components[ref].units[n].position`). For a **single reference**, `find_component_connections(project_path, component_ref)` returns that reference's own `component_info` (also with `units[n].position`) and its connections, without the whole netlist.
+
+---
+
+## 1. Plugin Tool Surface
+
+| Tool | Module | Description |
+|---|---|---|
+| `extract_schematic_netlist` | `netlist_tools` | Extract component inventory, nets, pin positions, and optionally wire topology from a `.kicad_sch` file |
+| `find_component_connections` | `netlist_tools` | List all electrical connections for a single reference designator |
+| `sync_symbol_index` | `symbol_tools` | Build or refresh the full-text symbol search index from installed KiCad libraries |
+| `get_symbol_sync_status` | `symbol_tools` | Return the last-sync timestamp and index size |
+| `search_library_symbols` | `symbol_tools` | Full-text search across all indexed symbols |
+| `get_library_symbol` | `symbol_tools` | Retrieve full definition and metadata for one symbol |
+| `list_symbol_libraries` | `symbol_tools` | List all known symbol libraries (names and paths) |
+| `list_library_symbols` | `symbol_tools` | List every symbol in a specific library |
+| `get_symbol_index_stats` | `symbol_tools` | Return aggregate counts for the index |
+| `get_library_symbol_pins` | `symbol_tools` | Return pin list (number, name, type, direction) for one symbol |
+| `add_symbol_to_schematic` | `symbol_edit_tools` | Place a library symbol onto a schematic |
+| `create_symbol_library` | `symbol_edit_tools` | Create a new `.kicad_sym` library and register it in sym-lib-table |
+| `create_symbol` | `symbol_edit_tools` | Generate a new symbol definition into an existing library (definition only — no schematic placement) |
+| `add_symbols_to_library` | `symbol_edit_tools` | Export cached symbols from a schematic into a library |
+| `find_symbols_not_in_libraries` | `symbol_edit_tools` | List schematic symbols missing from all available libraries |
+| `remove_symbols_from_library` | `symbol_edit_tools` | Remove named symbol definitions from an existing library |
+| `update_library_symbol_pin` | `symbol_edit_tools` | Rename pin numbers/names in a library symbol definition (batch, format-preserving) |
+| `update_schematic_symbol_pin` | `symbol_edit_tools` | Rename pin numbers/names in a schematic's cached `lib_symbols` copy (batch) |
+| `update_schematic_symbol_from_library` | `symbol_edit_tools` | Replace a schematic's cached `lib_symbols` definition with the current library version (definition only) |
+| `delete_symbol_library` | `symbol_edit_tools` | Delete an **empty** symbol library (file + table entry + index) |
+| `remove_footprints_from_library` | `pcb_library_tools` | Remove named footprints from an existing footprint library |
+| `delete_footprint_library` | `pcb_library_tools` | Delete an **empty** footprint library (directory + table entry + index) |
+| `remove_symbol_from_schematic` | `symbol_edit_tools` | Remove one or more components by reference designator |
+| `set_symbol_property` | `symbol_edit_tools` | Set or create a named property and/or the DNP, BOM, board and simulation flags on one or more components (batch, partial-apply) |
+| `list_symbol_properties` | `symbol_edit_tools` | Return all properties and the DNP/BOM/board/simulation flags for one or more components (batch) |
+| `delete_symbol_property` | `symbol_edit_tools` | Delete a named property from a component |
+| `move_component` | `symbol_edit_tools` | Move a component to new coordinates, optionally changing rotation |
+| `add_label_to_schematic` | `symbol_edit_tools` | Place a net label at specific coordinates |
+| `list_labels_in_schematic` | `symbol_edit_tools` | Return all net labels and their positions |
+| `delete_label_from_schematic` | `symbol_edit_tools` | Remove a net label by text and coordinates |
+| `connect_pins_with_wire` | `wire_edit_tools` | Connect two component pins automatically, resolving their schematic positions |
+| `connect_points_with_wire` | `wire_edit_tools` | Draw an orthogonal wire between two raw coordinates, placing a junction at an existing wire endpoint or on a wire's interior (splitting the wire there) |
+| `delete_wire_from_schematic` | `wire_edit_tools` | Remove a wire segment matching given start/end coordinates |
+| `delete_junctions_from_schematic` | `wire_edit_tools` | Remove junction dots matching given coordinates |
+| `prune_orphan_junctions` | `wire_edit_tools` | Delete unreferenced junction dots — no pin or label and at most one wire or bus (dry run by default) |
+
+---
+
+## 2. Recommended Usage Order
+
+A typical LLM editing session follows this pattern:
+
+1. **Read current state** — call `extract_schematic_netlist` with the schematic path from the `## Active KiCad Context` block. Inspect `analysis.components`, `analysis.power_nets`, and `analysis.signal_nets` to understand what is already present.
+2. **Find symbols** — if adding a new component, call `search_library_symbols` first to obtain the exact `library_name` and `name` values required by `add_symbol_to_schematic`. Never guess library names.
+3. **Place / edit / connect** — use the symbol-editing and wire-editing tools to make changes. After placing a symbol, call `extract_schematic_netlist` to get the new pin positions before routing wires.
+4. **Verify** — call `extract_schematic_netlist` again after all edits. Confirm expected nets exist in `analysis.signal_nets` or `analysis.power_nets` and that `analysis.floating_nets` is empty.
+
+> **Tip:** `connect_pins_with_wire` is the preferred wiring tool when the two endpoints are component pins — it resolves positions automatically. Use `connect_points_with_wire` only when routing to/from known coordinates (e.g. a label or an existing wire endpoint).
+
+---
+
+## 3. Tool Groups
+
+### 3.1 Netlist / Inspection Tools
+
+---
+
+#### `extract_schematic_netlist(schematic_path, include_wire_topology=False)`
+
+**Purpose:** Primary inspection tool. Returns the complete component inventory, net classification, pin positions, and optional wire geometry for a schematic file.
+
+**Key parameters:**
+- `schematic_path` (`str`) — absolute path to a `.kicad_sch` file.
+- `include_wire_topology` (`bool`, default `False`) — when `True`, adds a `wires` dict to `analysis` with per-wire net membership, start/end coordinates, and which pins touch each endpoint.
+
+**Return shape (`analysis` object):**
+
+```json
+{
+  "component_count": 12,
+  "net_count": 8,
+  "component_types": {"R": 4, "C": 2, "U": 1},
+  "components": {
+    "U2": {
+      "value": "motor driver",
+      "units": {
+        "1": {
+          "position": {"x": 101.6, "y": 93.8022, "rotation": 90},
+          "body_bbox": {"min_x": 96.52, "min_y": 89.2, "max_x": 142.24, "max_y": 98.4},
+          "pins": [
+            {"num": "14", "name": "PC11", "x": "96.52", "y": "172.54", "direction": "left", "net": "..."}
+          ]
+        },
+        "2": {
+          "position": {"x": 185.42, "y": 223.3422, "rotation": 90},
+          "body_bbox": {"min_x": 180.34, "min_y": 218.56, "max_x": 210.82, "max_y": 228.12},
+          "pins": [...]
+        }
+      }
+    }
+  },
+  "power_nets": [{"name": "GND", "pin_count": 6}],
+  "signal_nets": [{"name": "SDA", "pin_count": 3}],
+  "floating_nets": [{"net": "unconnected-(R2-Pad1)", "description": "..."}]
+}
+```
+
+`direction` is the wire-exit direction in screen coordinates: `"right"`, `"down"`, `"left"`, or `"up"`.
+
+**Net membership and names are KiCad's.** They come from
+`kicad-cli sch export netlist --format kicadsexpr`, joined on
+`(reference, pin number)` — never on coordinates. The s-expression pass in
+the same call supplies only geometry: unit placement, pin world `x`/`y` and
+`direction`, `body_bbox`, `wires`, `buses`, labels, junctions, and power
+symbols. Names are used verbatim, with no translation layer:
+`/MID` for a local label, `unconnected-(R1-Pad1)` for an unconnected pin,
+sheet-path-qualified names in hierarchical designs. Repeated calls on an
+unchanged design reuse a small in-process export cache keyed on the root
+sheet, every recursively referenced sub-sheet (found through the
+`Sheetfile`, `Sheet file` or `Sheet_File` property) and the owning project
+file. Each is stat'ed as `(mtime_ns, size, inode)`; only a stat-visible
+change to one of them invalidates the cache (an in-place rewrite that keeps
+size, `mtime_ns` and inode identical is not detected). `Sheetfile` values
+are decoded with the escape set KiCad's writer emits — `\"`, `\\`, `\n`,
+`\r` — so legal names containing quotes, newlines or carriage returns are
+included. Other sequences (`\t`, octal, `\xNN`) only appear in
+hand-edited or third-party files and are left untouched. A backslash is
+treated as a path separator, as it does in KiCad; a filename containing a
+literal backslash therefore cannot be referenced (KiCad itself cannot load
+it). `${...}` paths are not expanded, matching the KiCad 10.0.6 CLI. A
+working `kicad-cli` is required —
+without one the tool returns
+`{"success": false, "error": "kicad-cli not found; set KICAD_APP_PATH or install KiCad"}`
+and never falls back to a geometry-derived netlist. Only nets with at least
+one node on the requested sheet are returned; nets entirely inside
+sub-sheets are omitted, so `net_count` is sheet-local.
+
+**Power-name matching uses the sheet-local leaf.** `analysis.power_nets`
+compares the part after the last `/` with `startswith` over `VCC`, `VDD`,
+`GND`, `+5V`, `+3V3` and `+12V`, so `/GND`, `/Sheet1/GND`, `GND_SENSE` and
+`+3V3_FILTER` are power nets while `VSS` is not (it remains a signal net).
+`pattern_recognition.identify_filters` uses the same leaf with the exact
+set `GND`/`AGND`/`DGND`/`VSS` to decide a capacitor is grounded, so a
+sheet-local `/Sheet1/GND` counts as ground. The net names themselves are
+never rewritten.
+
+Components are nested per unit: `units` is keyed by unit number, and each
+unit carries its own `position` (anchor), `body_bbox` (world-space
+footprint), and `pins`. A single-unit component is nested under
+`units["1"]`. There is no merged top-level bbox — union the per-unit
+bboxes when you need a component's whole occupied region.
+
+Sub-sheets appear as ordinary components with `type: "sheet"`. Their
+`value` is the sub-sheet file path (not a symbol value), and
+`units[n].position` has no `rotation`. Their `pins` are the reduced
+sheet-pin shape `{num, number, name, x, y, net}`: there is no `electrical`
+or `direction` key (`pin["direction"]` raises `KeyError`), and
+`num == number == name ==` the sheet-pin name — sheet pins are addressed
+by name, never `REF.N`. KiCad's netlist export contains component pins
+only — sheet symbols are not components — so a sub-sheet pin's `net` is
+`null` (unless its reference happens to name an exported component).
+
+Junction dots, wire crossings and bus geometry are still reported by the
+geometry pass, but they do not decide connectivity: KiCad does, and its
+`nets` are copied verbatim. `include_wire_topology` names wires from the
+geometric point table derived from those same KiCad nets.
+
+`move_component` takes **deltas** (x/y shifts in mm, rotation increment)
+and accepts a `unit` number to move/rotate one unit individually
+(omitted = move all units together by the same delta, preserving their
+relative layout). Read the current anchor from `position` and subtract to
+express an absolute move as a delta.
+
+**When to use:** At the start of every session and after any structural edit to verify the result.
+
+---
+
+#### `find_component_connections(project_path, component_ref)`
+
+**Purpose:** Returns all nets and connected pins for a single reference designator. It parses the same netlist internally, so the parsing cost is the same as `extract_schematic_netlist`; the saving is a **smaller response**, which suits cases where the LLM only needs one component's connectivity and not the full schematic state.
+
+**Key parameters:**
+- `project_path` (`str`) — absolute path to a `.kicad_pro` file.
+- `component_ref` (`str`) — reference designator (e.g. `"R1"`).
+
+**Return shape:** `{"success": true, "project_path": "...", "schematic_path": "...", "component": "R1", "component_info": {"reference": "R1", "lib_id": "Device:R", "value": "10k", "footprint": "...", "units": {"1": {"position": {"x": 50.8, "y": 63.5, "rotation": 0}, "body_bbox": {"min_x": ..., ...}, "pins": [{"num": "1", "name": "~", "electrical": "passive", "x": ..., "y": ..., "direction": "up"}]}}}, "connections": [{"pin": "1", "net": "VCC", "connected_to": [{"component": "U1", "pin": "4"}]}], "connected_nets": ["VCC"], "pin_functions": {"1": {"name": "~", "type": "unknown"}}, "total_connections": 1}`
+
+**When to use:** When the engineer asks "what is R1 connected to?" without needing the full schematic state.
+
+A sub-sheet reference (`type: "sheet"`) returns that reduced sheet-pin shape minus the tool-added `net`: `{num, number, name, x, y}`, with no `electrical` or `direction` and `num == number == name ==` the sheet-pin name.
+
+---
+
+### 3.2 Symbol Index Tools
+
+> **Project scope:** Omitting `project_path` reads global libraries only. When working inside a project, pass that project's directory so its own `sym-lib-table` entries are included; other projects' libraries are never searched. The tools that accept `project_path` are `sync_symbol_index`, `search_library_symbols`, `get_library_symbol`, `get_library_symbol_pins`, `list_symbol_libraries`, `list_library_symbols`, and `get_symbol_index_stats`.
+
+#### `sync_symbol_index(force=False, project_path=None)`
+
+**Purpose:** Scans all installed KiCad symbol libraries and populates the local full-text search index. Must be called at least once before `search_library_symbols` will return results.
+
+**Key parameters:**
+- `force` (`bool`) — when `True`, rebuilds even if the index appears current.
+- `project_path` (`str | None`) — optional path to a project directory or a file inside it (e.g. the schematic). Syncs global plus that project's libraries; other projects' rows are never touched. Omit for global libraries only; when working inside a project, pass that project's directory.
+
+---
+
+#### `get_symbol_sync_status()`
+
+**Purpose:** Returns the last-sync timestamp and the number of indexed symbols. Use to decide whether `sync_symbol_index` is needed.
+
+---
+
+#### `search_library_symbols(query, project_path=None, limit=50)`
+
+**Purpose:** Full-text search across symbol name, description, and keywords in the index.
+
+**Key parameters:**
+- `query` (`str`) — search string (e.g. `"NPN transistor"`, `"STM32F4"`).
+- `project_path` (`str | None`) — optional path to a project directory or a file inside it. Global plus that project's libraries are searched; other projects' libraries are never shown. Omit for global libraries only; when working inside a project, pass that project's directory.
+- `limit` (`int`, default `50`) — maximum results.
+
+**Return shape:** `{"success": true, "count": N, "symbols": [{"library_name": "...", "name": "...", "description": "...", "pin_count": N}, ...]}`
+
+> **Important:** Always use the `library_name` value returned here verbatim as the `library_name` argument to other tools. For KiCad 10 symdir-style libraries the format is `"TableName/FileBaseName"` (e.g. `"Device/R_Small"`), **not** the bare table name (`"Device"`).
+
+---
+
+#### `get_library_symbol(library_name, symbol_name, project_path=None)`
+
+**Purpose:** Retrieve the full symbol definition including all properties and pin details.
+
+**Key parameters:**
+- `library_name` and `symbol_name` exactly as returned by `search_library_symbols`.
+- `project_path` (`str | None`) — optional path to a project directory or a file inside it. The lookup is scoped to global plus that project's libraries; other projects' libraries are never matched. Omit for global only; when working inside a project, pass that project's directory.
+
+---
+
+#### `list_symbol_libraries(limit=200, offset=0, project_path=None)`
+
+**Purpose:** Returns one row per known symbol library in scope — `name`, `symbol_count`, `file_path` — as a flat, paginated list. Useful for exploration when `search_library_symbols` returns no results; looking for a specific component, prefer `search_library_symbols`.
+
+**Key parameters:** `limit` / `offset` — pagination as described in the tool docstring; `project_path` scopes the listing exactly like `search_library_symbols`. Watch the `truncated` field to know when more pages remain.
+
+---
+
+#### `list_library_symbols(library_name, limit=50, offset=0, project_path=None)`
+
+**Purpose:** Lists every symbol inside a specific library. Use to browse a library after identifying it via `list_symbol_libraries`.
+
+**Key parameters:**
+- `library_name` — same format as above (`"TableName/FileBaseName"`).
+- `project_path` (`str | None`) — scopes the lookup to global plus that project's libraries; other projects' libraries are never matched.
+
+---
+
+#### `get_symbol_index_stats(project_path=None)`
+
+**Purpose:** Returns aggregate statistics (total symbols, total libraries, index size) for the scoped index (global plus the given project's, when `project_path` is set). Diagnostic only.
+
+---
+
+#### `get_library_symbol_pins(library_name, symbol_name, project_path=None)`
+
+**Purpose:** Returns the pin list (number, name, electrical type, direction) for a symbol without fetching the full definition. Use when planning wiring before placing a component.
+
+**Key parameters:** `library_name`, `symbol_name` as returned by `search_library_symbols`; `project_path` scopes the lookup like `get_library_symbol`.
+
+---
+
+### 3.3 Component Editing Tools
+
+All tools in this group write a backup to `<schematic_path>.bak` before saving.
+
+#### `add_symbol_to_schematic(schematic_path, library_name, symbol_name, x, y, rotation=0, value=None, fields_autoplaced=True)`
+
+**Purpose:** Places a symbol from a KiCad library onto a schematic. Injects the library definition, places one instance per symbol unit, and auto-aligns to the 1.27 mm (50-mil) grid.
+
+**Key parameters:**
+- `schematic_path` (`str`) — absolute path to `.kicad_sch`.
+- `library_name` (`str`) — as returned by `search_library_symbols`.
+- `symbol_name` (`str`) — as returned by `search_library_symbols`.
+- `x`, `y` (`float`) — placement coordinates in mm; snapped to 1.27 mm grid.
+- `rotation` (`int`) — `0`, `90`, `180`, or `270`.
+- `value` (`str | None`) — overrides the `Value` property; defaults to `symbol_name`.
+- `fields_autoplaced` (`bool`) — when `True` (the default) the placed symbol node gets
+  `(fields_autoplaced yes)`; when `False` the node is omitted and every property of the
+  placed symbol carries `(do_not_autoplace yes)`.  The Reference/Value coordinates are
+  computed and written by the tool either way: `FIELD_GAP = 2.6` mm above the
+  pin-inclusive world bbox for Reference, and Value a further `2.4` mm below the
+  Reference (`_FIELD_VALUE_PITCH`), i.e. 0.2 mm above the bbox top.  The flag records
+  that those positions came from an autoplace pass; it does **not** make KiCad reflow
+  fields when the schematic is opened — a schematic with `(fields_autoplaced yes)` and a
+  Reference deliberately at `(at 200 200 90)` kept that position through a KiCad 10.0.6
+  load + save, which only added fields such as `(do_not_autoplace no)` and
+  `(body_style 1)`.  The editor recomputes field positions only when the symbol is
+  moved/rotated or autoplace is triggered again, and `do_not_autoplace` opts an
+  individual field out of that recomputation.
+
+**Success response:** `{"success": true, "reference_assigned": "R3", "units_added": 1, "position": {"x": ..., "y": ...}}`
+
+**Failure response:** validation failures return `{"error": "<message>"}`; an unexpected exception during the write returns `{"success": false, "error": "<message>"}`.
+
+---
+
+#### `create_symbol_library(name, project_dir=None)`
+
+**Purpose:** Creates a new empty symbol library (`.kicad_sym`) and registers it in sym-lib-table, making it the target for the new library-aware `create_symbol`. Call this **before** `create_symbol` — that tool now requires an existing library.
+
+**Key parameters:**
+- `name` (`str`) — library nickname (sanitised to sym-lib-table-safe characters).
+- `project_dir` (`str | None`) — when given, the library file is created inside the project directory and registered in the project's `sym-lib-table` (created if absent) with a `${KIPRJMOD}` URI. When omitted, the library is created under `${KICADxx_3RD_PARTY}/symbols` and registered in the global user sym-lib-table.
+
+The library is created empty and indexed immediately, so `search_library_symbols` / `list_symbol_libraries` see it. Fails if the name is invalid, the library or file already exists (no silent overwrite), or the project directory does not exist.
+
+**Success response:** `{"library": "MyLib", "path": "/abs/MyLib.kicad_sym", "table_path": "/abs/sym-lib-table", "registered": true, "indexed": 0}`
+
+---
+
+#### `create_symbol(library, symbol_name, pins, reference_prefix="U", value=None, body_width=None, body_height=None, project_dir=None)`
+
+**Purpose:** Defines a brand-new symbol (rectangular body + one pin per entry) into an existing **user symbol library** (`.kicad_sym`) — **definition-only**. The schematic is never touched. To place an instance of the new symbol afterwards, call `add_symbol_to_schematic` (or `place_symbol_relative`) with `library_name` + `symbol_name`. Unlike `add_symbol_to_schematic`, no external library lookup is needed — the definition is generated from the `pins` argument. `library` must already exist — call `create_symbol_library` first.
+
+**Key parameters:**
+- `library` (`str`) — target library nickname; **must already exist** (create it with `create_symbol_library` first). Resolved through sym-lib-table.
+- `symbol_name` (`str`) — new symbol name; must match `^[A-Za-z][A-Za-z0-9_]*$` (no leading digit). Must **not** already exist in the library — no overwrite.
+- `pins` (`list[dict]`) — one entry per pin: `{"number": "1", "name": "IN", "type": "input", "direction": "left"}`. `type` must be in the pin-type whitelist: `input`, `output`, `bidirectional`, `tri_state`, `passive`, `free`, `no_connect`, `power_in`, `power_out`, `open_collector`, `open_emitter`, `unspecified`. `direction` must be `left`, `right`, `up`, or `down`. `number` must be a non-empty, unique string; `name` must be a string or `None` (rendered as empty). Pins on one side are laid out in counter-clockwise order (KiCad DIP convention), 2.54 mm (100 mil) apart.
+- `reference_prefix` (`str`) — prefix for the symbol's default `Reference` property (e.g. `U`); must match `^[A-Za-z][A-Za-z0-9_]*$` (must start with a letter). Defaults to `"U"`.
+- `value` (`str | None`) — overrides the `Value` property; defaults to `symbol_name`.
+- `body_width` / `body_height` (`float | None`) — body size in mm; omitted → default width 6.35 mm / height derived from the pin span. Enlarged (with a warning) if too small to contain the pins.
+- `project_dir` (`str | None`) — optional project directory when the target library is project-local (`${KIPRJMOD}` URI); the library is resolved in the global plus that project's scope. Omit for global libraries.
+
+The `lib_id` is `<library>:<symbol_name>`. Calling with a `symbol_name` that already exists in the library fails — there is no silent overwrite. Libraries inside the KiCad installation (system libraries) are refused with `{"error": ...}` — user libraries only.
+
+**Success response:** `{"success": true, "lib_id": "MyLib:MYOP", "library": "MyLib", "library_path": "/abs/MyLib.kicad_sym", "units_added": 1, "pin_count": N, "warnings": [...]}`
+
+**Failure response:** `{"error": "<message>"}` — note there is **no `success` key at all** in failures (unlike `add_symbol_to_schematic`, whose failures are `{"success": false, "error": ...}`). Treat any response containing `"error"` as a failure.
+
+---
+
+#### `add_symbols_to_library(schematic_path, symbols, library)`
+
+**Purpose:** Copies raw symbol definitions from a schematic's `lib_symbols` cache into an existing library (`.kicad_sym`). Read-only with respect to the schematic — the source file is never modified. Handles **any** cached symbol, not just `create_symbol`-generated ones.
+
+**Key parameters:**
+- `schematic_path` (`str`) — absolute path to the source `.kicad_sch`.
+- `symbols` (`list[str]`) — fully-qualified lib_ids (`"自定义:MYOP"`, `"Device:R"`). Matching is exact on the full lib_id; plain names are rejected (`failed` with reason `must_be_lib_id`).
+- `library` (`str`) — target library nickname (must already exist).
+
+Entries already present in the target library are reported in `skipped` (never overwritten); entries not present in the schematic are reported in `failed`. The library is re-indexed afterwards, keeping the row's **owning scope** — when the target library is declared in the project's sym-lib-table the index row stays project-owned, otherwise it stays global (never re-attributed to the project). Like `create_symbol`, a target library that resolves inside the KiCad installation is refused with `{"error": ...}` — user libraries only.
+
+**Success response:** `{"library": "MyLib", "library_path": "...", "exported": ["MyLib:MYOP"], "exported_count": 1, "failed": [], "failed_count": 0, "skipped": [], "skipped_count": 0, "indexed": 1}`
+
+---
+
+#### `find_symbols_not_in_libraries(schematic_path)`
+
+**Purpose:** Read-only discovery. Compares the `lib_id` of every symbol instance referenced by the schematic against the libraries actually available (project sym-lib-table, global user table, system libraries) and returns the symbols whose `(library, name)` resolves to nothing, consolidated per symbol with the reference designators that use it. Use before `add_symbols_to_library` to see which cached custom symbols still need exporting.
+
+**Key parameters:**
+- `schematic_path` (`str`) — absolute path to the `.kicad_sch` to inspect.
+
+**Success response:** `{"missing": [{"name": "MYOP", "library": "自定义", "references": ["U1"], "reference_count": 1}], "missing_count": 1}`
+
+---
+
+#### `remove_symbols_from_library(library, symbols, project_dir=None)`
+
+**Purpose:** Removes named symbol definitions from an existing symbol library (`.kicad_sym`). Only the library file is modified — no schematic is ever touched. Each requested plain symbol name must exist as a top-level definition; missing or unsafe names are reported in `failed` (valid names are still removed — no partial-commit ambiguity). The library is re-indexed so removed symbols disappear from search. Removing the *last* symbol leaves a valid empty library file.
+
+**Key parameters:**
+- `library` (`str`) — nickname of the target library (must exist in sym-lib-table).
+- `symbols` (`list[str]`) — plain symbol names to remove (e.g. `["NINJA_IO"]`). Must be non-empty.
+- `project_dir` (`str | None`) — project directory when the library is project-local; scopes the re-index so the project-owned row (not a same-nickname row of another project or the global scope) is updated.
+
+**Success response:** `{"library": "MyLib", "library_path": "...", "removed": ["MyLib:MYOP"], "removed_count": 1, "failed": [], "failed_count": 0, "indexed": 0}`
+
+---
+
+#### `update_library_symbol_pin(project_dir, lib_id, pins)`
+
+**Purpose:** Renames pin numbers and/or pin names in a **symbol library definition** (`.kicad_sym`) as a batch. This is the fix for symbols whose pins are numbered `P$1`, `P$2`, … while the assigned footprint uses `1`, `2`, … — the symbol↔footprint mapping only works when the numbers match. A one-pin edit is a one-element `pins` list.
+
+Only the quoted literals of the targeted `(number "…")` / `(name "…")` nodes are replaced: every other byte of the file (header, `generator` lines, formatting, original `\r\n`/`\n`, other symbols) stays byte-identical. The schematic is never touched — already-placed parts keep their cached copy until `update_schematic_symbol_pin` is called.
+
+**A pin number is the identity.** KiCad identifies a physical connection by pin **number** (duplicate numbers are legal and act as jumpers), so a rename applies to every definition that carries it, in the same write.
+
+**Numbers stay unique where they were unique.** A batch that would give two pins of the same part the same number is rejected with `{"error": ...}`; duplicates that already existed before the batch (KiCad stacked pins / `duplicate_pin_numbers_are_jumpers`) stay legal, so stacked pins can be renumbered. Pin **names** are not required to be unique and may be empty — only numbers carry identity.
+
+**Batch semantics:** the whole request is validated against its **final state** before anything is written. Selectors always match the pre-edit snapshot, so chains and cycles that form a valid permutation (`P$1 → 1`, `1 → 2`) are accepted. Exactly one `.bak`, one atomic write and one re-index are produced. A batch whose requested values are all already present returns `"changed": false` and writes nothing; partial no-ops inside a changed batch are fine. The library's permission bits are preserved, and a read-only file is refused with an actionable error instead of being silently rewritten. A file that is not valid s-expression data (no root node, unbalanced parentheses) is refused with a syntax error rather than reported as a missing symbol.
+
+**Key parameters:**
+- `project_dir` (`str`, required) — project directory (or a file inside it). Its `sym-lib-table` is searched first, then the global table, and the re-index is scoped to it. The libraries inside the KiCad installation are refused with the exact `{"error": ...}` used by `remove_symbols_from_library` (symbol library tools operate on user libraries only). A nickname in neither table returns the sym-lib-table not-found error; an entry whose URI points at a missing file keeps the plain missing-file message.
+- `lib_id` (`str`) — target as `"Library:Symbol"`, split on the **first** colon: the nickname registered in sym-lib-table plus the plain (unqualified) top-level symbol name. Both halves must be non-empty; there is no fallback lookup, no "unique nickname" guess and no scanning of other projects' tables — the nickname resolves exactly as given. Malformed values (missing colon or an empty half) return `{"error": "lib_id must be 'Library:Symbol' (got '...')"}`.
+- `pins` (`list[dict]`) — non-empty batch, at most 256 entries. Each entry:
+  - `pin_number` (`str`, required) — existing pin number selecting the pin(s) to edit;
+  - `new_number` (`str`, optional) — replacement number: non-empty token without whitespace, quotes, parentheses, backslashes or control characters, max 32 chars;
+  - `new_name` (`str`, optional) — replacement name: quotes, parentheses, backslashes and control characters (C0/DEL) are rejected; spaces and an empty string are written verbatim.
+
+  At least one of `new_number` / `new_name` is required per entry, and selectors must be unique.
+
+Errors — unknown selector, duplicate selector, a collision introduced by the batch, invalid field, derived symbol without own pins, empty list or more than 256 entries — return `{"error": ...}` and leave the file byte-identical with no `.bak` and no `.tmp`. Collision messages distinguish the cases the caller can act on: `pin number '7' is requested for more than one pin in this batch; give each pin a distinct number`, or `pin number '7' is already used by another pin in the symbol`. A new number that duplicates a pin KiCad resolves separately (another part of a multi-part symbol) is allowed and reported as a warning (`pin number '7' is also used by another pin of this symbol`); a number already used inside the same part is rejected, with no write.
+
+`pins_requested` counts requested entries; `pins_changed` counts changed pin **occurrences**, so a selector that matches two pins (stacked pins, shared numbers) reports `pins_requested: 1`, `occurrences: 2`, `pins_changed: 2`.
+
+**Success response:** `{"success": true, "library_name": "MyLib", "symbol_name": "MYOP", "library_path": "...", "pins_requested": 2, "pins_changed": 2, "occurrences": 2, "changes": [{"pin_number": "P$1", "old_number": "P$1", "old_name": "A", "new_number": "1", "new_name": "A", "changed": true}, {"pin_number": "P$2", "old_number": "P$2", "old_name": "B", "new_number": "2", "new_name": "B", "changed": true}], "changed": true, "backup_path": "...bak", "indexed": true, "warnings": []}`
+
+**Failure response:** `{"error": "<message>"}` — no `success` key.
+
+---
+
+#### `update_schematic_symbol_pin(schematic_path, lib_id, pins)`
+
+**Purpose:** Renames pin numbers and/or pin names in a schematic's **cached** `lib_symbols` copy as a batch. KiCad renders that embedded copy rather than the library file at load time, so an already-placed symbol (and every instance sharing `lib_id`) only sees the fix after this tool runs. The parsed tree is mutated and saved through the project's normal schematic save path, with a `.kicad_sch.bak` backup; the whole file is re-serialised, so formatting is **not** preserved byte-for-byte.
+
+The batch is validated against its **final state** before writing, with exactly one backup and one save. Chains/cycles that form a valid final permutation are accepted.
+
+When numbers change, the tool also rewrites the matching `(pin "<number>" (uuid …))` keys on the affected placements, preserving each `(uuid …)`: the instance key **is** the pin number (skip resolves placement pins by number and ignores the uuid child), so leaving the keys stale would drop pins from netlist/geometry queries. The rewrite uses one simultaneous mapping built from the pre-edit snapshot, so a chain never rewrites a key twice and a number freed by the batch cannot leave a stale key. Because a pin number is the identity of a physical connection (duplicate numbers are legal jumpers), every matching definition is edited together and every placement of `lib_id` gets its instance keys rewritten. Wires, junctions, labels, `instances`, properties and every other cached symbol are left untouched. The count is reported as `placements_updated`. The count is reported as `placements_updated`.
+
+**Key parameters:**
+- `schematic_path` (`str`) — absolute path to the `.kicad_sch` file.
+- `lib_id` (`str`) — the id **exactly as stored as the key** in the schematic's `lib_symbols` cache (`"Library:Symbol"` for library symbols; a bare `"R"` when that is what the file stores). Matching is byte-for-byte on that stored key: no format check, no nickname prefixing or stripping, no case folding, and no fallback between `"R"` and `"Device:R"` in either direction. An unknown id returns the not-found error with up to five available ids, e.g. `lib_id 'R' not found in the schematic's lib_symbols cache (available: 'Device:R', 'MyLib:LED')`.
+- `pins` (`list[dict]`) — same batch contract as `update_library_symbol_pin` (max 256 entries, unique selectors, final-state validation, control-character rejection). Numbers stay unique where they were unique: a batch that would give two pins of the same part the same number is rejected, while duplicates that already existed stay legal; names may repeat or be empty. `pins_changed` counts changed occurrences, not request entries.
+
+Every reference designator using `lib_id` is reported in `affected_references`, so the caller sees the blast radius. A missing `lib_id`, an unknown pin, a duplicate selector, a collision, or invalid arguments return `{"error": ...}` with the file untouched. Requested values already present → `"changed": false` and no write.
+
+**Success response:** `{"success": true, "lib_id": "Device:R", "symbol_name": "R", "pins_requested": 2, "pins_changed": 2, "occurrences": 2, "changes": [...], "changed": true, "backup_path": "...bak", "affected_references": ["R1", "R2"], "affected_count": 2, "placements_updated": 2, "warnings": []}`
+
+**Failure response:** `{"error": "<message>"}` — no `success` key.
+
+**Pairing rule:** the two tools edit independent copies. Fixing the library does **not** update schematics that already embed the old definition, and fixing a schematic does **not** update the library (future placements would still be wrong). For an already-placed part, call both — library first, then schematic — before `set_symbol_property` assigns the footprint:
+
+```text
+get_library_symbol_pins(library_name="MyLib", symbol_name="MYOP",
+                        project_path="/abs/project")
+update_library_symbol_pin(
+    project_dir="/abs/project", lib_id="MyLib:MYOP",
+    pins=[{"pin_number": "P$1", "new_number": "1"},
+          {"pin_number": "P$2", "new_number": "2"}])
+update_schematic_symbol_pin(
+    schematic_path="/abs/project/board.kicad_sch", lib_id="MyLib:MYOP",
+    pins=[{"pin_number": "P$1", "new_number": "1"},
+          {"pin_number": "P$2", "new_number": "2"}])
+set_symbol_property(schematic_path="/abs/project/board.kicad_sch",
+                    items=[{"reference": "U1", "property_name": "Footprint",
+                            "property_value": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"}])
+```
+
+---
+
+#### `update_schematic_symbol_from_library(schematic_path, project_dir, lib_id, dry_run=False)`
+
+**Purpose:** Replaces the schematic's cached `lib_symbols` definition of `lib_id` with the current definition read from the indexed symbol library — the "Update Symbols from Library" operation after a library change (for example renamed pins). The definition is replaced as a whole: graphics, pins (number, name, electrical type, shape, position, length), unit/style sub-symbols, symbol-level flags (`pin_numbers`, `pin_names`, `in_bom`, `on_board`, …) and the definition's symbol-level properties. Derived (`extends`) library symbols are flattened into a self-contained cache entry, and any degradation of that merge is reported in `warnings`.
+
+**Definition-only scope:** placements are deliberately **not** refreshed. Their `at`, rotation, mirror, unit, `uuid`, `instances` and every property (Reference, Value, Footprint, Datasheet, custom fields and their positions) stay exactly as they are. "Update fields" and dropping extra fields are non-goals of this tool; changing a placed part's fields is `set_symbol_property`'s job. Wires, junctions, labels, sheets and every other cached symbol are untouched. This keeps the operation predictable: a library refresh must not silently move parts, rewrite values, or change netlist identity.
+
+**Pin-key rewrite rule:** KiCad's `(pin "<number>" (uuid …))` placement key **is** the pin number, so a renumbering has to be mirrored or skip loses the pin. Renumbering is inferred positionally, because the library no longer carries the old numbers, and the inferred maps are kept **per `(unit, style)`**: a placement receives only the maps for its own unit plus unit `0` (common pins), so a renumber in one unit can never rewrite another unit's keys. A placement is skipped — `renumber_ambiguous` becomes true and the existing conflict warning is emitted — when its own-unit and unit-0 maps disagree, or when one scope maps a number that the other scope retains (including retaining the target). Within one scope, a positional group maps when every old occurrence there shares one number and every new occurrence shares one different number, with equal occurrence counts; this accepts a single pin and a fully renumbered stack (`1,1 -> 9,9`) but refuses a partially changed or heterogeneous stack visibly. The whole mapping is also rejected — nothing is rewritten and `renumber_ambiguous` is true with a warning — when one old number would map to two targets, when two old numbers would map to the same target, when a target collides with an old number that is deliberately retained (including a pin that keeps its number, e.g. `2 -> 3` while `3 -> 3`), or when only some occurrences of a duplicated number are mapped. Applied mappings are simultaneous (no chains), preserve each `(uuid …)`, and a mapping for a unit/style with no placement is reported (no pin keys needed rewriting). A pin that disappeared from the library keeps its placement key — removing it would silently change netlist identity. When a rejected renumber would otherwise make the per-key diff claim a pin was removed or moved, that diagnostic is qualified or suppressed in favour of the ambiguity warning. A pin that kept its number but moved is warned about with old and new coordinates, unit and style; attached wires are **not** moved by this tool.
+
+**Key parameters:**
+- `schematic_path` (`str`) — path to the target `.kicad_sch` file.
+- `project_dir` (`str`, required) — project directory (or a file inside it) scoping the symbol index. Only libraries visible in that scope are consulted: the project's own libraries plus the global libraries. There is no fallback outside that scope and no scanning of other projects.
+- `lib_id` (`str`) — the id **exactly as stored as the key** in the schematic's `lib_symbols` cache, as `"Library:Symbol"`. Lookup is an exact, case-sensitive match on the stored key; an unknown id returns the not-found error with up to five available ids. The id must contain a colon with both halves non-empty: a bare cached id such as `"R"` cannot be resolved to a library and returns an actionable error instead of guessing.
+- `dry_run` (`bool`, default `False`) — return the full diff summary and `changed` value without writing anything; the file stays byte-identical and no `.bak`/`.tmp` is produced.
+
+**Diff summary:** returned whether or not anything changed: `pins_added` / `pins_removed` (`number`, `name`, `unit`, `style`), `pins_renamed` (`number`, `old_name`, `new_name`, `unit`, `style`), `pins_renumbered` (`old_number`, `new_number`, `name`, `unit`, `style`), `pins_moved` (`number`, `name`, `old_at`, `new_at`, `unit`, `style`), `pins_modified` (one `number`, `unit`, `style`, `field`, `old`, `new` entry per changed pin field — electrical type, shape, length, hide, or `node` for any other pin-node difference), `pins_unclassified` (`number`, `unit`, `style`, `old`/`new` occurrence summaries for pin-multiset changes the number-keyed entries cannot attribute, e.g. a stacked pin shadowed by the same number), `properties_added` / `properties_removed` / `properties_changed` (property names), `properties_reordered` (pure order change) and `graphics_changed` (any non-pin, non-property child of the unit sub-symbols or symbol body differs). `changed` is the union of these reported components, so it is never true with an empty, unexplained diff and never false while the pin-occurrence multiset differs. The comparison is structural: whitespace, formatting and the top-level name prefix (`"Library:Symbol"` in the cache, plain name in the library) are ignored. Malformed or duplicate-keyed library nodes are invalid KiCad input and are outside the comparison scope: `changed` reflects pins, graphics, properties and symbol-level flags only.
+
+**Write behaviour:** `changed: false` writes nothing and returns `backup_path: null`. Otherwise the parsed tree is mutated in memory and saved exactly once through the project's normal schematic save path, which creates a `.kicad_sch.bak`; the file is re-serialised, so formatting is not preserved byte-for-byte. A second identical call returns `changed: false` (idempotent).
+
+**Success response:** `{"success": true, "lib_id": "MyLib:MYOP", "symbol_name": "MYOP", "library_name": "MyLib", "library_path": "...", "changed": true, "dry_run": false, "backup_path": "...bak", "pins_added": [], "pins_removed": [], "pins_renamed": [{"number": "1", "old_name": "IN", "new_name": "ANODE", "unit": 1, "style": 1}], "pins_renumbered": [], "pins_moved": [], "pins_modified": [], "pins_unclassified": [], "properties_added": [], "properties_removed": [], "properties_changed": [], "properties_reordered": false, "graphics_changed": false, "renumber_ambiguous": false, "affected_references": ["U1", "U2"], "affected_count": 2, "placements_updated": 0, "warnings": []}`. `placements_updated` counts placements whose pin keys were rewritten; `affected_references` lists every reference using `lib_id`; `renumber_ambiguous` reports a rejected mapping or a placement skipped because its own-unit and common-unit maps disagree.
+
+**Failure response:** `{"error": "<message>"}` — no `success` key. Missing file, wrong extension, unknown cached id, a bare `lib_id`, an unresolvable library/symbol (the error names the nickname, the symbol and the searched project scope), a malformed `extends` chain, definition-apply failures and save failures are all reported this way. These failures do not replace the target file. A save failure can still leave the `.bak` copied by the save path (and possibly a `.tmp`) beside the original, and the error message says so; earlier validation/extraction/extends failures leave the directory untouched.
+
+**Pairing rule:** this tool pushes a definition from library to schematic. To change the library *and* every placed part, edit the library first (`update_library_symbol_pin`, or external editing plus `sync_symbol_index`) and then call `update_schematic_symbol_from_library` for each affected schematic. Future placements pick up the library automatically; this tool only fixes schematics that already embed an old copy. Because placements are not refreshed, follow up with `set_symbol_property` only for fields you explicitly want to change on placed parts.
+
+---
+
+#### `delete_symbol_library(library, project_dir=None)`
+
+**Purpose:** Deletes an **empty** symbol library: the `.kicad_sym` file, its sym-lib-table entry (with `.bak` backup of the table), and its index entries. Refuses with `error` while the library still contains any top-level symbol — empty it first with `remove_symbols_from_library`. This tool never deletes a non-empty library.
+
+**Key parameters:**
+- `library` (`str`) — nickname of the library to delete.
+- `project_dir` (`str`, optional) — project directory when the library is project-local (`${KIPRJMOD}` URI). Omit for global libraries.
+
+**Ownership:** the index delete matches by **ownership** — with `project_dir` set, only the project-owned row is removed; a same-nickname library of another project (or the global scope) is never touched. Without it, the library must resolve in the global scope.
+
+**Success response:** `{"library": "MyLib", "path": "...", "table_path": "...", "unregistered": true, "table_backup": "...", "index_removed": true, "deleted": true}`
+
+**Non-empty refusal:** `{"error": "Library 'MyLib' is not empty (2 symbol(s): A, B); refusing to delete. Use remove_symbols_from_library first."}`
+
+**Partial-state failure:** if the file is removed but the sym-lib-table entry cannot be unregistered, the tool returns `{"error": ..., "file_removed": true, "table_unregistered": false, "index_removed": ..., "deleted": false}` — the index cleanup is still attempted and the error states exactly what was removed vs left; the tool never reports success in this state.
+
+---
+
+#### `remove_footprints_from_library(library, footprints, project_dir=None)`
+
+**Purpose:** Removes named footprint definitions (`.kicad_mod` files) from an existing footprint library (`.pretty` directory). Only the library directory is modified — the board (PCB) is never touched. Each requested plain footprint name must exist in the library directory; missing or unsafe names are reported in `failed` (valid names are still removed — no partial-commit ambiguity). The library is re-indexed so removed footprints disappear from search. Removing the *last* footprint leaves a valid empty library directory.
+
+**Key parameters:**
+- `library` (`str`) — nickname of the target library (must exist in fp-lib-table).
+- `footprints` (`list[str]`) — plain footprint names to remove (e.g. `["MYOP"]`). Must be non-empty.
+
+**Success response:** `{"library": "MyLib", "library_path": "...", "removed": ["MyLib:MYOP"], "removed_count": 1, "failed": [], "failed_count": 0, "indexed": 0}`
+
+---
+
+#### `delete_footprint_library(library, project_dir=None)`
+
+**Purpose:** Deletes an **empty** footprint library: the `.pretty` directory, its fp-lib-table entry (with `.bak` backup of the table), and its index entries. Refuses with `error` while the library directory still contains any `.kicad_mod` footprint — empty it first with `remove_footprints_from_library`. This tool never deletes a non-empty library.
+
+**Key parameters:**
+- `library` (`str`) — nickname of the library to delete.
+- `project_dir` (`str`, optional) — project directory when the library is project-local (`${KIPRJMOD}` URI). Omit for global libraries.
+
+**Success response:** `{"library": "MyLib", "path": "...", "table_path": "...", "unregistered": true, "table_backup": "...", "index_removed": true, "deleted": true}`
+
+**Non-empty refusal:** `{"error": "Library 'MyLib' is not empty (2 footprint(s): A.kicad_mod, B.kicad_mod); refusing to delete. Use remove_footprints_from_library first."}`
+
+**Partial-state failure:** if the directory is removed but the fp-lib-table entry cannot be unregistered, the tool returns `{"error": ..., "file_removed": true, "table_unregistered": false, "index_removed": ..., "deleted": false}` — the index cleanup is still attempted and the error states exactly what was removed vs left; the tool never reports success in this state.
+
+---
+
+#### `remove_symbol_from_schematic(schematic_path, references)`
+
+**Purpose:** Removes all placed units for one or more reference designators. Also removes the `lib_symbols` entry if no other placed symbol uses the same library ID.
+
+**Key parameters:**
+- `references` (`list[str]`) — one or more reference designators (e.g. `["C1", "R3"]`).
+
+**Success response:** `{"success": true, "total_removed_units": 2, "results": {"C1": {...}, "R3": {...}}, "warnings": []}`
+
+---
+
+#### `set_symbol_property(schematic_path, items)`
+
+**Purpose:** Sets or creates a named property and/or sets the placed symbol's KiCad boolean flags (`exclude_from_sim`, `in_bom`, `on_board`, `dnp`) on one or more placed components (e.g. `"Footprint"`, `"Value"`, `"MPN"`). Each `items` entry is `{"reference", "property_name", "property_value", "attributes"}`; an entry must carry the property pair, `attributes`, or both. All entries are processed in one parse and one save (single `.bak`). Partial-apply: an entry that errors (e.g. unknown designator) keeps a per-reference error while the remaining properties and flags are still written. Duplicate, empty, or unknown-field entries in `items` are rejected up front.
+
+**Key parameters:**
+- `items` (`list[dict]`) — one or more self-contained entries, e.g. `[{"reference": "R1", "property_name": "Value", "property_value": "22k"}, {"reference": "R2", "attributes": {"dnp": true, "in_bom": false}}]`. `property_name` is case-sensitive and must match the KiCad field name exactly; each target may carry its own property/value. `attributes` is an optional non-empty object whose keys are any subset of `exclude_from_sim` / `in_bom` / `on_board` / `dnp` and whose values must be real booleans (`"yes"`, `1`, and `null` are rejected, not coerced). A `property_name` equal to one of those four flag names is rejected; use `attributes` for flags. Flags omitted from `attributes` keep their current value, and missing flag nodes are inserted rather than raising.
+
+**Success response:** `{"success": true, "results": [{"success": true, "reference": "R1", "action": "updated", "units_updated": 1, "units_where_updated": 1, "units_where_added": 0, "attributes_applied": ["dnp", "in_bom"]}], "count": 1, "applied_count": 1, "failure_count": 0, "file_modified": "...", "backup_path": "..."}`
+
+`action` is `"attributes"` when only flags were requested; `attributes_applied` is the sorted list of flags written (property-only entries return `[]`); `units_where_updated` / `units_where_added` count property writes only. `units_updated` is the number of placed units that share the reference and were written — it does not depend on whether a value actually changed, unlike `units_where_updated` / `units_where_added`.
+
+---
+
+#### `list_symbol_properties(schematic_path, references)`
+
+**Purpose:** Returns all properties and their values for one or more components, plus the placed symbol's boolean flags (`exclude_from_sim`, `in_bom`, `on_board`, `dnp`). Use before `set_symbol_property` to discover existing field names and flag states.
+
+**Key parameters:**
+- `references` (`list[str]`) — one or more component designators, e.g. `["R1", "C2"]`. Must be non-empty and unique.
+
+**Success response:** `{"success": true, "results": [{"success": true, "reference": "R1", "properties": [{"name": "Reference", "value": "R1"}, {"name": "Value", "value": "10k"}], "attributes": {"exclude_from_sim": false, "in_bom": true, "on_board": true, "dnp": false}}], "count": 1, "failure_count": 0}`
+
+All four `attributes` keys are always present; each is `true` / `false`, or `null` when the flag node is missing or its value is unrecognised. Both `properties` and `attributes` are read from the first unit of the reference; a well-formed multi-unit symbol should carry identical flags on every unit. Flags never appear in `properties`.
+
+---
+
+#### `delete_symbol_property(schematic_path, reference, property_name)`
+
+**Purpose:** Deletes a non-mandatory property from a component. Cannot delete `Reference` or `Value`.
+
+---
+
+#### `move_component(schematic_path, reference, x, y, rotation=None, unit=None)`
+
+**Purpose:** Shifts a component by a delta, optionally updating rotation. `x`/`y` are **deltas** in mm (each snapped to the 1.27 mm grid, **+Y is down**); `rotation` is a **delta** in degrees applied as `old + rotation` per unit (0/90/180/270). Omitted axes are left unchanged. All units of the reference share the same shift; `unit=N` limits the move/rotate to that unit of a multi-unit symbol (no overlap-avoidance search).
+
+**Key parameters:**
+- `x`, `y` (`float | None`) — delta in mm.
+- `rotation` (`int | None`) — delta in degrees (0/90/180/270).
+- `unit` (`int | None`) — optional unit to scope the move to.
+
+**Success response:** `{"success": true, "reference": "R1", "unit": null, "position": {"x": ..., "y": ...}, "rotation": ..., "units_updated": 1, "body_bbox": {...}}` — `position`/`rotation` are the new **absolute** anchor and rotation of the first moved unit; `body_bbox` is the world-space union of the moved units after the move.
+
+---
+
+### 3.4 Label Editing Tools
+
+All label tools write `.kicad_sch.bak` before saving.
+
+#### `add_label_to_schematic(schematic_path, text, x, y, angle=0, label_type="local", shape="input")`
+
+**Purpose:** Places a local, global, or hierarchical net label at the given coordinates. A label connects all pins that touch the same label text.
+
+**Key parameters:**
+- `text` (`str`) — label text; must not be empty.
+- `x`/`y` (`float`, mm) — connection point; must be on the 1.27 mm grid (the tool does not snap or validate grid alignment).
+- `angle` (`int`) — 0, 90, 180, or 270.
+- `label_type` (`str`) — `local`, `global`, or `hierarchical`.
+- `shape` (`str`) — shape for global/hierarchical labels (`input`, `output`, `bidirectional`, `tri_state`, `passive`).
+
+**Justify:** `(justify ...)` is derived from `angle`; it is never left at the template default.
+
+| angle | local | global | hierarchical |
+|---|---|---|---|
+| 0 | `left bottom` | `left` | `left` |
+| 90 | `left bottom` | `left` | `left` |
+| 180 | `right bottom` | `right` | `right` |
+| 270 | `right bottom` | `right` | `right` |
+
+**Success response:** `{"success": true, "label": {"text": "SDA", "x": 100.0, "y": 50.0, "direction": "right", "label_type": "local", "shape": null}, "file_modified": "...", "backup_path": "...kicad_sch.bak"}` — `direction` describes the text orientation derived from `angle` (`0` → `right`, `90` → `up`, `180` → `left`, `270` → `down`); `shape` is `null` for local labels.
+
+---
+
+#### `list_labels_in_schematic(schematic_path)`
+
+**Purpose:** Returns every net label in the schematic with its text and position. Use before placing a new label to avoid duplicates or to find a label's coordinates for deletion.
+
+**Success response:** `{"success": true, "labels": [{"text": "SDA", "x": ..., "y": ..., "rotation": 0}, ...]}`
+
+---
+
+#### `delete_label_from_schematic(schematic_path, label_text, x, y)`
+
+**Purpose:** Removes a specific label instance identified by text and position. If two labels share the same text, only the one at the given coordinates is removed.
+
+---
+
+### 3.5 Wire Tools
+
+All tools in this group write `.kicad_sch.bak` before saving.
+
+#### `connect_pins_with_wire(schematic_path, from_ref, from_pin, to_ref, to_pin)`
+
+**Purpose:** Resolves pin schematic positions automatically (accounting for placement and rotation), then routes a smart orthogonal wire between them. Automatically places junction dots when either endpoint is already wired. Preferred for pin-to-pin connections.
+
+**Key parameters:**
+- `from_ref` / `to_ref` (`str`) — reference designators.
+- `from_pin` / `to_pin` (`str`) — pin numbers as strings (e.g. `"1"`, `"A2"`).
+
+**Success response:** `{"success": true, "wire": {"from": {...}, "to": {...}}, "collision_free": true, "auto_junctions_added": [...]}`
+
+---
+
+#### `connect_points_with_wire(schematic_path, start_x, start_y, end_x, end_y)`
+
+**Purpose:** Routes a smart orthogonal wire between two raw schematic coordinates. Use it when the endpoints are known bare coordinates (e.g. a net label position or an existing wire tip); when both endpoints are symbol pins, prefer `connect_pins_with_wire`, which resolves pin positions itself.
+
+Routing is orthogonal (horizontal-vertical). If an endpoint lies on the interior of an existing wire, a junction is placed there and that wire is split at the endpoint, so KiCad ≥ 10 keeps the junction on reload; an endpoint that coincides with an existing wire endpoint or an already-wired pin also gets a junction automatically.
+
+**Key parameters:**
+- `start_x` / `start_y` / `end_x` / `end_y` (`float`) — mm in KiCad screen convention (**+Y is down**); align to the 1.27 mm grid.
+
+**Success response:** `{"success": true, "wire": {"start": {x, y}, "end": {x, y}}, "junctions_added": [...]}`
+
+---
+
+#### `delete_wire_from_schematic(schematic_path, start_x, start_y, end_x, end_y)`
+
+**Purpose:** Removes a wire segment whose start and end coordinates match the given values (within floating-point tolerance). Use `extract_schematic_netlist` with `include_wire_topology=True` to obtain exact wire coordinates before calling.
+
+---
+
+#### `delete_junctions_from_schematic(schematic_path, points, tolerance=0.01)`
+
+**Purpose:** Removes every junction dot that coincides with one of `points` (a list of `{"x", "y"}` dicts in mm) within `tolerance`. A point reports as found when at least one junction matches it; all junctions at a matching coordinate are removed. Use it to clear dots left behind after `delete_wire_from_schematic`.
+
+**Success response:** `{"success": true, "deleted_count": n, "deleted": [{"x", "y"}, ...], "file_modified": "...", "backup_path": "..."}` — `"not_found": [indices]` is present only when at least one point matched nothing. When no point matches, the file is left untouched and the response is `{"error": "...", "not_found": [indices]}`.
+
+---
+
+#### `prune_orphan_junctions(schematic_path, dry_run=True)`
+
+**Purpose:** Scans every junction and deletes one only when **both** conditions hold (within 0.01 mm): no symbol pin, power-symbol pin, local/global/hierarchical net label, or hierarchical sheet pin lies at the point; and at most one wire or bus segment touches it, counting a segment once whether an endpoint is there or its interior passes through.
+
+Everything else is kept. The rule is deliberately conservative because KiCad can attach a conductor *mid-segment*, where the junction is the only thing making the connection: a pin landing on a wire's interior, two wires crossing with a junction, a bus T, and a wire ending on another wire's interior all have at most one endpoint at the point. Even two collinear wire ends are kept — a leftover dot is harmless, a broken net is not.
+
+`dry_run=True` (default) returns `candidates` (`{x, y, wires, buses, has_pin, has_label}`, only for junctions that would be deleted) and `junction_count` without writing the file or a backup. `dry_run=False` also returns `deleted_count`, `deleted`, `file_modified`, and `backup_path`, and writes only when at least one junction is removed.
+
+---
+
+### 3.6 Version Tools
+
+#### `save_project_version(project_file, keep=None, include_files=None)`
+
+**Purpose:** Saves one project version archive so the whole file set can be restored together.
+
+**Key parameters:**
+- `project_file` (`str`) — absolute path to the owning `.kicad_pro`.
+- `keep` (`int | None`) — number of archives to retain (default 10); oldest are pruned first.
+- `include_files` (`list[str] | None`) — extra files to archive, such as `sym-lib-table`/`fp-lib-table`. A relative entry is resolved against the project directory (the directory containing `project_file`), not the server process cwd; absolute entries are used as given.
+
+**Whole-project merge:** in plugin mode the tool reads the published project state (`KCAA_PROJECT_STATE_FILE`) and, when the record's `project_root` (realpath) equals the project directory and its `profile_file` equals `project_file`'s basename, merges every `pcb_files`/`schematic_files` entry into the archive. A standalone MCP server (no state variable), an invalid record, or a record naming another project silently keeps the explicit list only.
+
+**Containment rule:** every `include_files` entry (explicit or merged) is archived only when it is an existing file whose `realpath` (symlinks resolved) is inside the project directory. A missing file, a non-file, a `..` escape, or an absolute path/symlink outside the root fails the tool call with an error naming the entry as supplied; the snapshot is never silently narrowed. Entries already covered are skipped silently. The resolved `files` list uses project-relative paths, so those names can be passed back as `include_files`.
+
+**Archive layout:** a single `.tar.gz` at `<project_dir>/.versions/project/<project_stem>.project.<timestamp>.tar.gz`. Members are stored under their project-relative paths (`hardware/main_bus.kicad_sch`), plus `.manifest.json` with each member's SHA-256. Restore extracts every member over the project tree, and the `files` result lists the archived relative paths.
+
+**Success response:** `{"success": true, "version_id": "...", "archive_path": "...", "created": true, "files": [...]}`
+
+#### `restore_project_version(project_file, version_id)`
+
+**Purpose:** Restores every file in a saved version archive over the project tree, returning the whole project to one consistent state.
+
+**Pre-restore backup:** before extracting, the tool archives the current on-disk state of every safe file member of the selected archive (manifest, non-files, absolute paths, `..`, symlinked parents and members that resolve outside the project are refused). This is the archive's file set — including nested sheets such as `hardware/main_bus.kicad_sch` — not just the default project trio; safe members that no longer exist on disk are skipped. The backup's path and version id are returned as `backup_of_current` and `backup_version_id`, so restoring that backup rolls the edited nested file back too. Unsafe members are never extracted, cannot abort the restore, and are counted in `backup_skipped`. The source archive is excluded from retention pruning while it is being restored. Archives written before manifests existed are restored from their member list alone.
+
+**Success response:** `{"success": true, "restored_from": "...", "backup_of_current": "...", "backup_version_id": "...", "backup_skipped": 0, "files": [...]}`
+
+---
+
+## 4. Deferred Capabilities
+
+| Capability | Reason deferred | Target milestone |
+|---|---|---|
+| `list_projects` | Plugin provides active-project context directly; the profile exposes `get_project_structure` instead (see README) | Review after initial plugin is stable |
+| `open_project` | KiCad plugin manages project opening directly | Not applicable |
+| `get_drc_history` | Tool removed; DRC history is not exposed in the plugin profile | Not planned |
+| `generate_pcb_thumbnail`, `generate_thumbnail_with_cli` | `kicad-cli` dependency | Separate milestone |
+| `get_bom`, `export_bom_csv` | `kicad-cli` dependency | Separate milestone |
+| All pattern tools (`pattern_tools.py`) | Not needed for direct editing workflows | Optional future addition |
+| `validate_project` | Superseded by netlist inspection tools for editing validation | Review later |
+| `validate_project_boundaries`, `generate_validation_report` | Module deleted in #239; it was never registered and could not be imported (missing utils) | Not applicable |
+| PCB edit / query / routing / zone / group tools | Shipped in later milestones; see README *Available Tools* | Shipped |
+
+---
+
+## 5. Context Passed by the Plugin
+
+The plugin renders the canonical project record (see
+[project_state.md](project_state.md)) into the system prompt:
+
+```
+## Active KiCad Context
+Project root: /path/to/project
+Project file: /path/to/project/project.kicad_pro
+Schematic files:
+- /path/to/project/project.kicad_sch
+- /path/to/project/hardware/main_bus.kicad_sch
+PCB files:
+- /path/to/project/hardware/main.kicad_pcb
+```
+
+Manifest entries are absolute paths under `Project root`. The block names no
+"current" file: the state tracks the project, not editor focus. Pass one of
+the listed schematic/PCB paths as the explicit path argument; the LLM must
+ask the engineer which file to edit when the decision is ambiguous. When the
+record is missing or invalid the whole block is omitted.
+
+### 5.1 Project resolution failures
+
+Project-relative paths are resolved from the same record, with no fallback
+search:
+
+- a path inside `project_root` resolves to the record's `profile_file`;
+- a path outside the current project is refused with an error naming the
+  active `<project_root>` — another project's `.kicad_pro` is never adopted;
+- with no valid record, or when the recorded project file has disappeared,
+  resolution fails with a message telling the user to reopen the panel and
+  retry;
+- the same rules back the pre-edit and Auto Route snapshots: a snapshot that
+  cannot name the whole project fails before any edit instead of degrading
+  to the touched file alone.
+
+---
+
+## 6. Error Handling Contract
+
+- **All tools** return `{"success": false, "error": "<human-readable message>"}` on failure. A missing `success` key should be treated as a failure.
+- The LLM **must check `success`** before using any other fields in the response. Do not assume a tool succeeded because it returned a dict.
+- If a file write fails mid-save, the backup at `<schematic_path>.bak` remains valid and can be used for recovery.
+- The LLM should **report errors clearly to the engineer** rather than silently retrying or continuing with a partial state. Include the `error` string verbatim in the message to the user.
+- If `success` is `false` after `add_symbol_to_schematic` or a wire edit, do not attempt further edits that depend on that operation.

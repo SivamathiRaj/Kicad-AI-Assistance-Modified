@@ -1,0 +1,128 @@
+# Capability Inventory
+
+This document records the **keep / defer / remove** classification for the tools enumerated below, which are part of the plugin-facing profile as it stands today. It covers the schematic/symbol editing surface with its symbol and footprint library tools, plus the project and DRC rows that were formerly deferred or removed. The rest of the plugin profile — PCB editing, query, routing, zones, placement and groups, hierarchical sheets, no-connect flags, versioning, skills, ERC and KiCad IPC — is not enumerated here. The README's *Available Tools* tables document the **full server surface**, including full-profile-only tools such as `list_projects`; the plugin profile is not limited to what is listed here: §1.1 lists the part of that profile this document classifies; the remaining areas above are documented in the README, and `kicad_plugin/tool_registry.py` holds the profile's per-tool policies.
+
+---
+
+## 1. Tools
+
+### 1.1 Keep — plugin-facing surface (37 tools)
+
+Every tool listed here is registered by the plugin profile, grouped by area; the profile's other areas (e.g. PCB, sheets, no-connect, versioning, skills, ERC, KiCad IPC) are out of scope for this document and documented in the README. `run_drc_check` uses the IPC bridge to open KiCad's dialog rather than editing files directly; the rest edit files directly (skip or `sexpdata`; no `kicad-cli`).
+
+#### Netlist / Inspection (`netlist_tools.py`)
+
+| Tool | Purpose |
+|------|---------|
+| `extract_schematic_netlist` | Read connectivity and components from one `.kicad_sch` file |
+| `find_component_connections` | Find all nets connected to a specific component reference |
+
+These are **read-before-edit** tools. The LLM must call at least one of these before making changes to understand existing connectivity.
+
+#### Symbol Index (`symbol_tools.py`)
+
+| Tool | Purpose |
+|------|---------|
+| `sync_symbol_index` | Build or refresh the SQLite symbol search index |
+| `get_symbol_sync_status` | Check whether the index is current |
+| `search_library_symbols` | Full-text search across all indexed symbol libraries |
+| `get_library_symbol` | Get full definition of one symbol by library + name |
+| `list_symbol_libraries` | Enumerate all known `.kicad_sym` libraries |
+| `list_library_symbols` | List all symbols in one library |
+| `get_symbol_index_stats` | Return total library / symbol counts |
+| `get_library_symbol_pins` | Get pin list for a symbol |
+
+These are read-only tools. They must be used when the LLM is asked to add a component so it can find the correct library name and symbol name before calling `add_symbol_to_schematic`.
+
+#### Component and Label Editing (`symbol_edit_tools.py`)
+
+| Tool | Purpose |
+|------|---------|
+| `add_symbol_to_schematic` | Place a new symbol at a given position |
+| `create_symbol` | Define a new symbol into a symbol library (definition only — no schematic placement) |
+| `remove_symbol_from_schematic` | Remove one or more symbols by reference |
+| `set_symbol_property` | Update any property and/or the DNP, BOM, board and simulation flags on one or more components (batch, partial-apply) |
+| `update_schematic_symbol_pin` | Rename a pin number/name in a schematic's cached `lib_symbols` copy |
+| `update_schematic_symbol_from_library` | Replace a schematic's cached `lib_symbols` definition with the current library version (definition only) |
+| `list_symbol_properties` | Read all properties and the DNP/BOM/board/simulation flags of one or more components (batch) |
+| `delete_symbol_property` | Remove a custom property |
+| `move_component` | Shift a component by a delta, optionally per unit |
+| `add_label_to_schematic` | Add a local, global, or hierarchical net label at a position; justify follows the angle |
+| `list_labels_in_schematic` | Enumerate all labels in a schematic |
+| `delete_label_from_schematic` | Remove a label by text and position |
+
+All write operations create a `.bak` backup before writing.
+
+#### Library Management (`symbol_edit_tools.py`, `pcb_library_tools.py`)
+
+| Tool | Purpose |
+|------|---------|
+| `create_symbol_library` | Create a `.kicad_sym` library (global 3rd-party or project-local) and register it in sym-lib-table |
+| `delete_symbol_library` | Delete an **empty** symbol library (file + table entry + index) |
+| `add_symbols_to_library` | Copy cached schematic symbols into a symbol library, re-indexing it |
+| `remove_symbols_from_library` | Remove named symbol definitions from a library and re-index it |
+| `update_library_symbol_pin` | Rename a pin number/name in a library symbol definition (format-preserving) |
+| `find_symbols_not_in_libraries` | List schematic symbols missing from all available libraries |
+| `remove_footprints_from_library` | Remove named footprints from a library directory and re-index it |
+| `delete_footprint_library` | Delete an **empty** footprint library (directory + table entry + index) |
+
+Empty-only deletion refuses to remove a library that still holds definitions. Only the library file/directory, its lib-table entry and its index rows are touched — never the schematic or board.
+
+#### Wire Editing (`wire_edit_tools.py`)
+
+| Tool | Purpose |
+|------|---------|
+| `connect_pins_with_wire` | Auto-route a wire between two named component pins |
+| `connect_points_with_wire` | Route an orthogonal wire between two raw coordinates, adding junctions where needed |
+| `delete_wire_from_schematic` | Remove a wire segment by start/end coordinates |
+| `delete_junctions_from_schematic` | Remove junction dots at the given coordinates |
+| `prune_orphan_junctions` | Delete unreferenced junction dots — no pin or label and at most one wire or bus (dry run by default) |
+
+#### Project Query (`project_tools.py`)
+
+| Tool | Purpose |
+|------|---------|
+| `get_project_structure` | Return project metadata, the sheet hierarchy and the local lib-table paths |
+
+#### DRC (`drc_tools.py`)
+
+| Tool | Purpose |
+|------|---------|
+| `run_drc_check` | Open the Design Rules Checker dialog in the running KiCad editor via IPC |
+
+---
+
+### 1.2 Defer — valid tools outside the plugin profile (1 tool)
+
+These tools exist and are registered by the full profile, but the plugin profile does not expose them.
+
+| Tool | Module | Reason Deferred |
+|------|--------|----------------|
+| `list_projects` | `project_tools.py` | Plugin provides project context directly; filesystem scanning is not needed |
+
+---
+
+### 1.3 Remove from the plugin-facing profile (7 tools)
+
+These tools are excluded from the plugin profile: they depend on `kicad-cli` subprocesses, perform OS-level actions that belong to KiCad itself, or serve use cases not relevant to the plugin.
+
+| Tool | Module | Reason |
+|------|--------|--------|
+| `open_project` | `project_tools.py` | Uses OS-level `open`/`xdg-open`; KiCad plugin manages project lifecycle |
+| `validate_project` | `analysis_tools.py` | Superseded by netlist inspection; unclear CLI dependency |
+| `generate_pcb_thumbnail` | `export_tools.py` | `kicad-cli` dependent |
+| `analyze_bom` | `bom_tools.py` | `kicad-cli` dependent |
+| `export_bom_csv` | `bom_tools.py` | `kicad-cli` dependent |
+| `identify_circuit_patterns` | `pattern_tools.py` | Pattern recognition not needed for editing workflows |
+| `validate_project_boundaries` | `validation_tools.py` | Module deleted in #239; it was never registered and could not be imported (missing utils) |
+
+---
+
+## 2. Summary
+
+| Category | Keep | Defer | Remove |
+|----------|------|-------|--------|
+| Tools | 37 | 1 | 7 |
+| **Total** | **37** | **1** | **7** |
+
+Section 1.1 holds 37 tools: 21 come from the original milestone-1 list — 18 keep their names and 3 were renamed in `820c1b9` (`set_symbol_property`, `list_symbol_properties`, `delete_symbol_property`). `create_symbol` and `connect_points_with_wire` came later (making 23 from that surface), as did the seven symbol- and footprint-library tools, the two pin-editing tools `update_library_symbol_pin` and `update_schematic_symbol_pin`, the definition-refresh tool `update_schematic_symbol_from_library`, the junction-cleanup tools `delete_junctions_from_schematic` and `prune_orphan_junctions`, and `get_project_structure` and `run_drc_check` were reclassified from §1.2/§1.3 once the plugin profile started exposing them.
